@@ -1,24 +1,30 @@
 import html
 import json
+import hashlib
 import logging
 import os
+import random
 import re
 import shutil
 import subprocess
 import threading
 import time
 import unicodedata
+import uuid
+from collections import OrderedDict
 from copy import copy
 from string import Template
 from typing import Any, Dict, Optional, Tuple, cast
 import deepl
+import httpx
 import ollama
 import openai
 import requests
 import xinference_client
 from azure.ai.translation.text import TextTranslationClient
 from azure.core.credentials import AzureKeyCredential
-from tenacity import retry, retry_if_exception_type
+from tenacity import before_sleep_log, retry, retry_if_exception
+from tenacity import retry_if_exception_type
 from tenacity import stop_after_attempt
 from tenacity import wait_exponential
 
@@ -58,6 +64,43 @@ _GOOGLE_RATE_LIMIT_STATUS = frozenset({429, 503})
 # 每次 3 次重试"之后仍然全失败，基本可断定是出口 IP 被限死而非瞬时抖动。
 _GOOGLE_RATE_LIMIT_FAIL_FAST = 12
 
+# === 端点健康（每端点熔断） ===
+# 实测同一出口 IP：translate.google.com/m 连续 5/5 次 429（中位 3.32s），
+# 而同域 JSON 端点 5/5 次 200（中位 1.47s）。旧实现每段都先打 /m，等于给
+# 每个段落白付一次失败请求。这里按端点记连续失败并指数冷却，成功后清零。
+_ENDPOINT_COOLDOWN_BASE = 30.0
+_ENDPOINT_COOLDOWN_MAX = 900.0
+_endpoint_health: Dict[str, Tuple[int, float]] = {}
+_endpoint_health_lock = threading.Lock()
+
+
+def _endpoint_available(key: str) -> bool:
+    with _endpoint_health_lock:
+        _failures, blocked_until = _endpoint_health.get(key, (0, 0.0))
+        return time.monotonic() >= blocked_until
+
+
+def _record_endpoint_failure(key: str) -> None:
+    with _endpoint_health_lock:
+        failures, _until = _endpoint_health.get(key, (0, 0.0))
+        failures += 1
+        cooldown = min(
+            _ENDPOINT_COOLDOWN_MAX, _ENDPOINT_COOLDOWN_BASE * (2 ** (failures - 1))
+        )
+        _endpoint_health[key] = (failures, time.monotonic() + cooldown)
+    logger.debug("endpoint %s cooling down for %.0fs (#%d)", key, cooldown, failures)
+
+
+def _record_endpoint_success(key: str) -> None:
+    with _endpoint_health_lock:
+        _endpoint_health.pop(key, None)
+
+
+def _reset_endpoint_health() -> None:
+    """清空端点健康表（测试隔离 / 用户手动重试）。"""
+    with _endpoint_health_lock:
+        _endpoint_health.clear()
+
 
 class TranslationRateLimitError(RuntimeError):
     """持续限流的硬失败：整篇翻译应中止，而不是逐块回落原文。
@@ -81,27 +124,61 @@ _openai_client_cache: Dict[Tuple[str, str], Any] = {}
 _openai_client_cache_lock = threading.Lock()
 
 
-def _get_openai_client(base_url, api_key):
-    """按 ``(base_url, api_key)`` 复用 ``openai.OpenAI`` client（8.2.2）。
+def _make_openai_http_client(proxy: Optional[dict]) -> Optional["httpx.Client"]:
+    """Build the httpx client used by the OpenAI SDK, with an explicit proxy.
+
+    Why explicit: ``httpx``/OpenAI read proxy settings from the environment and
+    honor ``NO_PROXY``. Machines configured for a system proxy often carry a
+    machine-level ``NO_PROXY`` that lists ``api.openai.com``,
+    ``generativelanguage.googleapis.com``, ``api.groq.com`` … — those entries
+    then silently send foreign API calls direct, where they time out, while the
+    same requests through the configured proxy succeed. Passing an explicit
+    proxy (and letting httpx mount it for all URLs) makes ``NO_PROXY`` unable to
+    strip it. ``trust_env`` stays on for custom CA bundles.
+    """
+    url = ""
+    if proxy:
+        url = str(proxy.get("https") or proxy.get("http") or "").strip()
+    if not url:
+        return None
+    try:
+        # Passing ``http_client`` makes the SDK skip its own 600s read timeout;
+        # httpx's 5s default would abort every long LLM completion.
+        return httpx.Client(
+            proxy=url,
+            timeout=httpx.Timeout(connect=5.0, read=600.0, write=600.0, pool=600.0),
+        )
+    except Exception as exc:  # noqa: BLE001 -- bad proxy must not kill engine
+        logger.warning("OpenAI client proxy %r rejected by httpx: %s", url, exc)
+        return None
+
+
+def _get_openai_client(base_url, api_key, proxy=None):
+    """按 ``(base_url, api_key, proxy)`` 复用 ``openai.OpenAI`` client（8.2.2）。
 
     Returns:
-        共享的 client 实例（同一 base_url+api_key 只会构造一次）。
+        共享的 client 实例（同一 base_url+api_key+proxy 只会构造一次）。
     """
     import openai as _openai  # noqa: PLC0415
 
-    key = (str(base_url or ""), str(api_key or ""))
+    proxy_url = str((proxy or {}).get("https") or (proxy or {}).get("http") or "")
+    key = (str(base_url or ""), str(api_key or ""), proxy_url)
     with _openai_client_cache_lock:
         client = _openai_client_cache.get(key)
         if client is None:
             if len(_openai_client_cache) >= _OPENAI_CLIENT_CACHE_MAX:
                 _openai_client_cache.clear()  # 多租户切换：整表清理防泄漏
-            client = _openai.OpenAI(base_url=base_url, api_key=api_key)
+            client = _openai.OpenAI(
+                base_url=base_url,
+                api_key=api_key,
+                http_client=_make_openai_http_client(proxy),
+            )
             _openai_client_cache[key] = client
         return client
 
 
-def _get_azure_openai_client(base_url, model, api_version, api_key):
-    """按 ``(base_url, model, api_version, api_key)`` 复用 AzureOpenAI client。"""
+def _get_azure_openai_client(base_url, model, api_version, api_key, proxy=None):
+    """按 ``(base_url, model, api_version, api_key, proxy)`` 复用 AzureOpenAI client。"""
     import openai as _openai  # noqa: PLC0415
 
     key = (
@@ -109,6 +186,7 @@ def _get_azure_openai_client(base_url, model, api_version, api_key):
         str(model or ""),
         str(api_version or ""),
         str(api_key or ""),
+        str((proxy or {}).get("https") or (proxy or {}).get("http") or ""),
     )
     with _openai_client_cache_lock:
         client = _openai_client_cache.get(key)
@@ -120,6 +198,7 @@ def _get_azure_openai_client(base_url, model, api_version, api_key):
                 azure_deployment=model,
                 api_version=api_version,
                 api_key=api_key,
+                http_client=_make_openai_http_client(proxy),
             )
             _openai_client_cache[key] = client
         return client
@@ -195,7 +274,7 @@ HTTP_TIMEOUT = (5, 20)
 def _resolve_translator_proxy(envs=None) -> dict | None:
     """解析翻译请求的 HTTP(S) 代理。
 
-    优先级: PDF2ZH_PROXY(env) > PDF2ZH_PROXY(GUI 环境变量行) > HTTPS_PROXY > HTTP_PROXY。
+    优先级: PDF2ZH_PROXY(env) > PDF2ZH_PROXY(GUI 环境变量行) > HTTPS_PROXY > HTTP_PROXY > ALL_PROXY。
     返回 requests 的 ``proxies`` 风格 dict，未配置时返回 None。
     """
     candidates = [
@@ -205,6 +284,8 @@ def _resolve_translator_proxy(envs=None) -> dict | None:
         os.environ.get("https_proxy"),
         os.environ.get("HTTP_PROXY"),
         os.environ.get("http_proxy"),
+        os.environ.get("ALL_PROXY"),
+        os.environ.get("all_proxy"),
     ]
     for c in candidates:
         if c:
@@ -232,36 +313,225 @@ _MIN_REQUEST_INTERVAL_ENV = "PDF2ZH_MIN_REQUEST_INTERVAL"
 #: ConfigManager 里与上述环境变量等价的键名（GUI 设置抽屉写这里）。
 _MIN_REQUEST_INTERVAL_KEY = "min_request_interval"
 
+#: 更直观的等价设置：每分钟最多请求数（RPM）。请求间隔 = max(手动间隔, 60/RPM)。
+#: 设置 0 表示显式关闭限速（包括下面匿名引擎的默认值）。
+_MAX_REQUESTS_PER_MINUTE_ENV = "PDF2ZH_MAX_REQUESTS_PER_MINUTE"
+_MAX_REQUESTS_PER_MINUTE_KEY = "max_requests_per_minute"
+
+#: 匿名网页版引擎的安全默认值。实测 4 线程下 Google 可到 15 次/秒，几十秒内
+#: 就被出口 IP 限流；60 RPM（1 次/秒）明显低于触发阈值，又不会让整本书慢到
+#: 不可用。带 key 的 LLM 服务不设默认值（它们本身每次请求就要数秒）。
+_ENGINE_DEFAULT_RPM = {"google": 60, "bing": 60}
+
 #: 节流用的锁 + 上次请求时间。类级别共享：翻译器实例是按 document 建的，
 #: 而限流要管的是「出口 IP 的总速率」，不是单个实例。
 _rate_lock = threading.Lock()
 _last_request_at = 0.0
 
 
-def _request_interval() -> float:
-    """当前生效的请求间隔（秒）；0 = 不节流。
+def _read_rate_setting(key: str, env_name: str) -> Optional[float]:
+    """Read a numeric throttle setting (config first, then env).
 
-    读两次：ConfigManager（GUI 写入的用户设置）优先，其次环境变量
-    （CLI / 批处理）。解析失败一律回 0 —— 配错一个数不该让翻译崩掉，
-    顶多是回到不限流。
+    Returns ``None`` when neither source is configured, and the parsed value
+    (including an explicit ``0``) otherwise. ConfigManager 的值优先于环境变量
+    —— GUI 保存后必须立刻覆盖遗留的 CLI 配置。
     """
+    raw = None
     try:
         from pdf2zh.config import ConfigManager
+
+        raw = ConfigManager.get(key, None)
     except Exception:  # pragma: no cover - config 不可用不影响主流程
-        ConfigManager = None  # noqa: N806
-    try:
         raw = None
-        if ConfigManager is not None:
-            raw = ConfigManager.get(_MIN_REQUEST_INTERVAL_KEY, None)
-        if raw in (None, ""):
-            raw = os.environ.get(_MIN_REQUEST_INTERVAL_ENV)
-        value = float(str(raw).strip() or 0)
-        return value if value > 0 else 0.0
+    if raw in (None, ""):
+        raw = os.environ.get(env_name)
+    if raw in (None, ""):
+        return None
+    try:
+        value = float(str(raw).strip())
     except (TypeError, ValueError):
-        return 0.0
+        return None
+    return value if value >= 0 else None
 
 
-def _throttle() -> None:
+def _max_requests_per_minute() -> Optional[float]:
+    """Configured RPM; ``None`` = 未配置，``0`` = 显式不限速。"""
+    return _read_rate_setting(
+        _MAX_REQUESTS_PER_MINUTE_KEY, _MAX_REQUESTS_PER_MINUTE_ENV
+    )
+
+
+def _engine_default_rpm(engine: Optional[str]) -> float:
+    name = str(engine or "").split(":", 1)[0].strip().lower()
+    return float(_ENGINE_DEFAULT_RPM.get(name, 0.0))
+
+
+def _request_interval(default_rpm: float = 0.0) -> float:
+    """当前生效的请求间隔（秒）；0 = 不节流。
+
+    来源按优先级：ConfigManager（GUI）> 环境变量（CLI）> 引擎默认值。
+    间隔与 RPM 同时配置时取更慢的那个（``max``）；显式 0 会关闭引擎默认值，
+    给需要满速的用户一个明确的逃生口。
+    """
+    interval = _read_rate_setting(_MIN_REQUEST_INTERVAL_KEY, _MIN_REQUEST_INTERVAL_ENV)
+    rpm = _max_requests_per_minute()
+    if interval is None and rpm is None and default_rpm > 0:
+        rpm = default_rpm
+    effective = interval or 0.0
+    if rpm is not None and rpm > 0:
+        effective = max(effective, 60.0 / rpm)
+    return effective if effective > 0 else 0.0
+
+
+# === 统一的服务商重试策略 ===
+# 各引擎原来的重试次数从 0 次（Bing/DeepL/Ollama/Tencent…）到 100 次
+# （OpenAI）不等，且没人尊重 Retry-After。统一为：只重试瞬时错误，
+# 有上限、带抖动、优先按服务端给的 Retry-After 等待。
+def _retry_after_seconds(exc: BaseException) -> Optional[float]:
+    """服务端 ``Retry-After``（秒）；无响应头时返回 None。"""
+    response = getattr(exc, "response", None)
+    headers = getattr(response, "headers", None) if response is not None else None
+    if headers is None:
+        headers = getattr(exc, "headers", None)
+    raw = headers.get("Retry-After") if hasattr(headers, "get") else None
+    if not raw:
+        return None
+    try:
+        return max(0.0, float(str(raw).strip()))
+    except (TypeError, ValueError):
+        return None
+
+
+def _is_transient_error(exc: BaseException) -> bool:
+    """瞬时错误：网络超时/连接失败、429、5xx。硬失败（持续限流）不重试。"""
+    if isinstance(exc, TranslationRateLimitError):
+        return False
+    if isinstance(exc, (requests.Timeout, requests.ConnectionError)):
+        return True
+    if isinstance(exc, requests.HTTPError):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        return status is None or status in (408, 425, 429) or status >= 500
+    # 各 SDK 的通用状态码（ollama.ResponseError 等）
+    status = getattr(exc, "status_code", None)
+    if isinstance(status, int) and (status in (408, 425, 429) or status >= 500):
+        return True
+    try:
+        import openai as _openai
+
+        if isinstance(exc, _openai.APIConnectionError):
+            return True
+        if isinstance(exc, _openai.APIStatusError):
+            return exc.status_code in (408, 425, 429) or exc.status_code >= 500
+    except Exception:  # noqa: BLE001 -- 分类器不能因可选依赖失败而崩
+        pass
+    try:
+        import deepl as _deepl
+
+        if isinstance(
+            exc,
+            (
+                _deepl.exceptions.TooManyRequestsException,
+                _deepl.exceptions.InternalServerException,
+                _deepl.exceptions.ConnectionException,
+            ),
+        ):
+            return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _provider_wait(retry_state) -> float:
+    """等待时长：Retry-After 优先（≤60s），否则指数退避 + 50–100% 抖动。"""
+    exc: Optional[BaseException] = None
+    outcome = getattr(retry_state, "outcome", None)
+    if outcome is not None:
+        try:
+            exc = outcome.exception()
+        except Exception:  # noqa: BLE001
+            exc = None
+    retry_after = _retry_after_seconds(exc) if exc is not None else None
+    if retry_after is not None:
+        return min(retry_after, 60.0)
+    attempt = max(1, int(getattr(retry_state, "attempt_number", 1)))
+    return min(30.0, 2.0 ** (attempt - 1)) * (0.5 + random.random() / 2)
+
+
+def _provider_retry(attempts: int = 3):
+    """统一重试装饰器（见上）：默认 3 次，LLM 长请求可给更多次。"""
+    return retry(
+        retry=retry_if_exception(_is_transient_error),
+        stop=stop_after_attempt(attempts),
+        wait=_provider_wait,
+        reraise=True,
+        before_sleep=before_sleep_log(logger, logging.WARNING),
+    )
+
+
+def _is_rate_limited_error(exc: BaseException) -> bool:
+    """429 / 验证码 / 持续限流硬失败（普通网络错误不算）。"""
+    if isinstance(exc, TranslationRateLimitError):
+        return True
+    status = getattr(getattr(exc, "response", None), "status_code", None)
+    if status == 429:
+        return True
+    text = str(exc).lower()
+    return "http 429" in text or "rate-limited" in text or "captcha" in text
+
+
+# === 引擎运行指标（进程内，供 /api/engines/{name}/metrics） ===
+_engine_metrics: Dict[str, Dict[str, Any]] = {}
+_engine_metrics_lock = threading.Lock()
+
+
+def _record_engine_call(
+    name: str, latency: float, outcome: str, error: str = ""
+) -> None:
+    with _engine_metrics_lock:
+        m = _engine_metrics.setdefault(
+            name,
+            {
+                "requests": 0,
+                "ok": 0,
+                "errors": 0,
+                "rate_limited": 0,
+                "cache_hits": 0,
+                "total_latency_s": 0.0,
+                "last_error": "",
+            },
+        )
+        if outcome == "cache":
+            m["cache_hits"] += 1
+            return
+        m["requests"] += 1
+        m["total_latency_s"] += max(0.0, latency)
+        if outcome == "ok":
+            m["ok"] += 1
+        else:
+            m["errors"] += 1
+            if outcome == "rate_limited":
+                m["rate_limited"] += 1
+            m["last_error"] = str(error)[:300]
+
+
+def engine_metrics_snapshot() -> Dict[str, Dict[str, Any]]:
+    """每引擎指标快照（拷贝；含平均延迟）。"""
+    with _engine_metrics_lock:
+        out: Dict[str, Dict[str, Any]] = {}
+        for name, m in _engine_metrics.items():
+            d = dict(m)
+            d["avg_latency_s"] = round(d["total_latency_s"] / max(1, d["requests"]), 3)
+            out[name] = d
+        return out
+
+
+def _reset_engine_metrics() -> None:
+    """清空指标（测试隔离 / 服务重载）。"""
+    with _engine_metrics_lock:
+        _engine_metrics.clear()
+
+
+def _throttle(default_rpm: float = 0.0, engine: str = "") -> None:
     """发请求前预约一个不早于当前请求间隔的时刻。
 
     没有它时并发度就是 RPM：``--thread 4`` 约等于每秒 4 次请求起步，而匿名端点
@@ -275,9 +545,19 @@ def _throttle() -> None:
     预约以「上次出发时刻」为基准，不是"上次结束时刻"：一次比间隔还慢的请求
     （LLM 动辄几秒）之后，下一个请求应当**立刻**走，不该再白等一个满间隔
     —— 实测两次 0.6s 的请求按结束时刻记账会被拖成 1.2s。
+
+    ``engine`` 给出时按引擎分别记账；跨进程模式（默认开启，见
+    :mod:`pdf2zh.rate_limit`）下预算由本机所有进程共享。
     """
-    interval = _request_interval()
+    interval = _request_interval(default_rpm)
     if interval <= 0:
+        return
+    from pdf2zh import rate_limit
+
+    if rate_limit.cross_process_enabled():
+        delay = rate_limit.reserve(engine or "default", interval)
+        if delay > 0:
+            time.sleep(delay)
         return
     global _last_request_at
     with _rate_lock:
@@ -294,6 +574,11 @@ class BaseTranslator:
     envs = {}
     lang_map: dict[str, str] = {}
     CustomPrompt = False
+    #: 用户未配置任何限速设置时的引擎级默认 RPM（见 ``_ENGINE_DEFAULT_RPM``）。
+    default_rpm = 0.0
+    #: 单次请求的输入上限（字符）；0 = 不限制。超过时 ``translate()`` 会在
+    #: 自然边界切分后逐段翻译并拼接，避免服务商静默截断（Bing 只收 1000 字）。
+    max_input_chars = 0
 
     def __init__(self, lang_in: str, lang_out: str, model: str, ignore_cache: bool):
         lang_in = self.lang_map.get(lang_in.lower(), lang_in)
@@ -329,7 +614,11 @@ class BaseTranslator:
         if envs is not None:
             for key in envs:
                 self.envs[key] = envs[key]
-            ConfigManager.set_translator_by_name(self.name, self.envs)
+            # 只在确实变化时落盘：TranslateConverter 每个 chunk 构造一次翻译器，
+            # 无条件写会把共享 config.json 重写 O(chunks) 次（并行 worker 还会
+            # 争同一把文件锁）。值相同即无需写。
+            if ConfigManager.get_translator_by_name(self.name) != self.envs:
+                ConfigManager.set_translator_by_name(self.name, self.envs)
 
     def add_cache_impact_parameters(self, k: str, v):
         """
@@ -348,13 +637,59 @@ class BaseTranslator:
         if not (self.ignore_cache or ignore_cache):
             cache = self.cache.get(text)
             if cache is not None:
+                _record_engine_call(self.name, 0.0, "cache")
                 return cache
 
-        _throttle()
-        translation = self.do_translate(text)
-        if translation is not None:
+        _throttle(getattr(self, "default_rpm", 0.0), self.name)
+        started = time.perf_counter()
+        try:
+            translation = self._translate_respecting_limit(text)
+        except Exception as exc:
+            _record_engine_call(
+                self.name,
+                time.perf_counter() - started,
+                (
+                    "rate_limited"
+                    if isinstance(exc, TranslationRateLimitError)
+                    else "error"
+                ),
+                f"{type(exc).__name__}: {exc}",
+            )
+            if _is_rate_limited_error(exc):
+                from pdf2zh import rate_limit
+
+                if rate_limit.cross_process_enabled():
+                    try:
+                        # AIMD：429 后速率减半，后续预约自动放慢并缓慢恢复。
+                        rate_limit.note_rate_limited(self.name)
+                    except Exception:  # noqa: BLE001 -- 退避更新失败不影响翻译
+                        logger.debug("rate-limit backoff update failed", exc_info=True)
+            raise
+        _record_engine_call(self.name, time.perf_counter() - started, "ok")
+        if translation is not None and translation != "IRREPARABLE TRANSLATION ERROR":
             self.cache.set(text, translation)
         return translation
+
+    def _translate_respecting_limit(self, text: str) -> str:
+        """按 ``max_input_chars`` 切分超长输入，逐段翻译后拼接。
+
+        各服务商的长度上限差异很大（Bing 1000、Google ~5000、LLM 按上下文），
+        而旧的各 ``do_translate`` 只会 ``text[:N]`` 静默截断 —— 丢掉尾部内容。
+        在基类统一处理，新引擎只需声明一个数字。
+        """
+        limit = int(getattr(self, "max_input_chars", 0) or 0)
+        if limit <= 0 or len(text) <= limit:
+            return self.do_translate(text)
+        parts = (self.do_translate(chunk) for chunk in _split_long_text(text, limit))
+        return " ".join(part for part in parts if part)
+
+    def translate_batch(self, texts: list[str]) -> list[str]:
+        """批量翻译；默认逐条走 :meth:`translate`（缓存/限速/指标语义一致）。
+
+        有原生批量接口的引擎（DeepL/Azure）覆盖本方法，并在内部自行处理
+        缓存、限速与重试；调用方不需要感知差异。
+        """
+        return [self.translate(text) for text in texts]
 
     def do_translate(self, text: str) -> str:
         """
@@ -421,6 +756,33 @@ class BaseTranslator:
 class GoogleTranslator(BaseTranslator):
     name = "google"
     lang_map = {"zh": "zh-CN"}
+    #: 匿名网页版端点：60 RPM 是防止「一开翻就打满出口 IP」的安全底线。
+    default_rpm = 60.0
+    #: /m 与 translate_a 的单请求上限（官网 ~5000）。
+    max_input_chars = 5000
+
+    #: Primary anonymous scraper endpoint. It has been serving Google's
+    #: anti-abuse interstitial (HTTP 429 + ``/sorry/index``) to some exit IPs
+    #: while the JSON endpoints below still work through the same proxy.
+    endpoint = "https://translate.google.com/m"
+    #: (url, client, needs_dt) fallbacks. All return ``translate_a`` JSON and
+    #: need no API key; tried in order when the scraper page is blocked. The
+    #: same-host ``/translate_a/single`` endpoint is listed first because live
+    #: measurements showed it surviving the ``/m`` CAPTCHA interstitial through
+    #: the same proxy exit, while the Google API hosts were TLS-reset.
+    json_endpoints = (
+        ("https://translate.google.com/translate_a/single", "gtx", True),
+        ("https://clients5.google.com/translate_a/t", "dict-chrome-ex", False),
+        ("https://translate.googleapis.com/translate_a/single", "gtx", True),
+    )
+    scraper_headers = {
+        "User-Agent": "Mozilla/4.0 (compatible;MSIE 6.0;Windows NT 5.1;SV1;.NET CLR 1.1.4322;.NET CLR 2.0.50727;.NET CLR 1.1.04506.30)"  # noqa: E501
+    }
+    json_headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",  # noqa: E501
+        "Accept": "application/json,text/plain,*/*",
+        "Referer": "https://translate.google.com/",
+    }
 
     def __init__(
         self, lang_in, lang_out, model, ignore_cache=False, envs=None, **kwargs
@@ -432,10 +794,6 @@ class GoogleTranslator(BaseTranslator):
             self._proxy = proxy
         else:
             self._proxy = None
-        self.endpoint = "https://translate.google.com/m"
-        self.headers = {
-            "User-Agent": "Mozilla/4.0 (compatible;MSIE 6.0;Windows NT 5.1;SV1;.NET CLR 1.1.4322;.NET CLR 2.0.50727;.NET CLR 1.1.04506.30)"  # noqa: E501
-        }
         #: 连续限流计数 + 锁：多线程翻译下 ``+=`` 要显式同步，不能赌 GIL。
         self._rate_limit_streak = 0
         self._rate_limit_lock = threading.Lock()
@@ -463,64 +821,198 @@ class GoogleTranslator(BaseTranslator):
             return " ".join(p for p in parts if p)
         return self._translate_once(text)
 
-    def _translate_once(self, text):
-        text = text[:5000]  # google translate max length
+    @staticmethod
+    def _parse_json_result(payload: Any) -> str:
+        """Normalise both ``translate_a`` shapes into plain text.
+
+        ``clients5`` returns one ``[translated, detected_lang]`` entry per
+        segment; ``translate.googleapis.com`` nests segments one level deeper.
+        Unknown shapes return ``""`` so the caller can try the next endpoint.
+        """
+        if isinstance(payload, str):
+            return payload
+
+        def _segments(node: Any) -> str:
+            if not isinstance(node, list):
+                return ""
+            if node and isinstance(node[0], str):
+                return node[0]
+            return "".join(
+                seg[0]
+                for seg in node
+                if isinstance(seg, list) and seg and isinstance(seg[0], str)
+            )
+
+        if isinstance(payload, list) and payload:
+            first = payload[0]
+            if isinstance(first, str):
+                return first
+            if isinstance(first, list):
+                if first and isinstance(first[0], list):
+                    return _segments(first)
+                return _segments(payload)
+        return ""
+
+    def _translate_with_scraper(self, text: str):
         response = self.session.get(
             self.endpoint,
             params={"tl": self.lang_out, "sl": self.lang_in, "q": text},
-            headers=self.headers,
+            headers=self.scraper_headers,
             timeout=HTTP_TIMEOUT,
         )
+        if response.status_code == 400:
+            return "IRREPARABLE TRANSLATION ERROR", response, None
         re_result = re.findall(
             r'(?s)class="(?:t0|result-container)">(.*?)<', response.text
         )
         if response.status_code in _GOOGLE_RATE_LIMIT_STATUS:
-            # Google 对出口 IP 的频率限制。旧代码把这种情况当成「页面解析失败」
-            # 静默回落原文：一次重试都没有，整本书翻完交付一份全英文 PDF，且
-            # 退出码 0、无任何告警（实测 325 页书 90 秒 1367 次 429）。
-            # 抛 HTTPError 交给上面的 tenacity 重试；连续限流则直接硬失败。
-            with self._rate_limit_lock:
-                self._rate_limit_streak += 1
-                streak = self._rate_limit_streak
-            retry_after = response.headers.get("Retry-After", "")
-            logger.warning(
-                "Google Translate 被限流（HTTP %d%s），重试中；连续限流 %d 次。",
-                response.status_code,
-                f"，Retry-After={retry_after}s" if retry_after else "",
-                streak,
-            )
-            if streak >= _GOOGLE_RATE_LIMIT_FAIL_FAST:
-                raise TranslationRateLimitError(
-                    f"Google Translate 持续限流（HTTP {response.status_code}，已连续 "
-                    f"{streak} 次），翻译已中止 —— 继续执行只会产出原文 PDF。常见原因："
-                    "代理/VPN 出口 IP 被 Google 限流；请更换代理节点、降低翻译线程数，"
-                    "或改用其他翻译服务。"
-                )
+            return None, response, f"HTTP {response.status_code}"
+        if response.status_code >= 400:
             response.raise_for_status()
-        if response.status_code == 400:
-            result = "IRREPARABLE TRANSLATION ERROR"
-        elif not re_result:
-            # Google returned unexpected page format (rate-limited, captcha, etc.)
-            # Fall back to original text instead of crashing
-            logger.warning(
-                "Google Translate returned unparseable response (len=%d, status=%d). "
-                "Falling back to original text.",
-                len(response.text),
-                response.status_code,
+        if not re_result:
+            # 429 often arrives as a "200 + /sorry/index captcha page" too.
+            return None, response, "unparseable response (likely CAPTCHA page)"
+        return html.unescape(re_result[0]), response, None
+
+    def _translate_with_json(self, url: str, client: str, needs_dt: bool, text: str):
+        params = {
+            "client": client,
+            "sl": self.lang_in,
+            "tl": self.lang_out,
+            "q": text,
+        }
+        if needs_dt:
+            params["dt"] = "t"
+        response = self.session.get(
+            url,
+            params=params,
+            headers=self.json_headers,
+            timeout=HTTP_TIMEOUT,
+        )
+        if response.status_code in _GOOGLE_RATE_LIMIT_STATUS:
+            return None, response, f"HTTP {response.status_code}"
+        if response.status_code >= 400:
+            response.raise_for_status()
+        try:
+            result = self._parse_json_result(response.json())
+        except ValueError:
+            result = ""
+        if not result:
+            return None, response, "unparseable JSON response"
+        return html.unescape(result), response, None
+
+    def _record_rate_limit(self, response, detail: str) -> None:
+        """Count one blocked request (all endpoints tried) and fail fast."""
+        with self._rate_limit_lock:
+            self._rate_limit_streak += 1
+            streak = self._rate_limit_streak
+        retry_after = (getattr(response, "headers", {}) or {}).get("Retry-After", "")
+        logger.warning(
+            "Google Translate 所有端点均被限流（%s%s），重试中；连续限流 %d 次。",
+            detail,
+            f"，Retry-After={retry_after}s" if retry_after else "",
+            streak,
+        )
+        if streak >= _GOOGLE_RATE_LIMIT_FAIL_FAST:
+            raise TranslationRateLimitError(
+                f"Google Translate is rate-limited (HTTP 429 / CAPTCHA blocked) on "
+                f"all endpoints for {streak} consecutive attempts; translation "
+                "aborted to avoid producing an untranslated PDF. 常见原因：代理/VPN "
+                "出口 IP 被 Google 限流。请更换代理节点、降低 RPM/线程数，或稍后重试。"
             )
-            result = text
+
+    def _translate_once(self, text):
+        text = text[:5000]  # google translate max length
+        attempts = [("scraper", self.endpoint, "", False)]
+        attempts += [
+            ("json", url, client, dt) for url, client, dt in self.json_endpoints
+        ]
+
+        def _key(attempt) -> str:
+            return f"google:{attempt[0]}:{attempt[1]}"
+
+        healthy = [a for a in attempts if _endpoint_available(_key(a))]
+        if healthy:
+            to_try = healthy
         else:
-            response.raise_for_status()
-            with self._rate_limit_lock:
-                self._rate_limit_streak = 0  # 成功一次即清零，容忍偶发限流
-            result = html.unescape(re_result[0])
-        return remove_control_characters(result)
+            # 全部冷却（通常意味着整体被限流/断网）：退回旧行为逐个尝试，
+            # 保持错误语义与重试次数不变；只要有一个端点恢复，下一段就只打
+            # 健康端点。全冷却时仍做半开探测的收益不值多一套分支。
+            to_try = attempts
+        skipped = len(attempts) - len(to_try)
+        last_response = None
+        last_detail = "unknown error"
+        last_error: Optional[Exception] = None
+        for kind, url, client, needs_dt in to_try:
+            key = _key((kind, url, "", False))
+            try:
+                if kind == "scraper":
+                    result, response, detail = self._translate_with_scraper(text)
+                else:
+                    result, response, detail = self._translate_with_json(
+                        url, client, needs_dt, text
+                    )
+            except requests.HTTPError as exc:
+                status = getattr(getattr(exc, "response", None), "status_code", None)
+                last_error = exc
+                if status in _GOOGLE_RATE_LIMIT_STATUS:
+                    _record_endpoint_failure(key)
+                    last_response, last_detail = exc.response, f"HTTP {status}"
+                    continue
+                raise
+            except requests.RequestException as exc:
+                # One endpoint being unreachable (TLS reset / timeout / DNS) says
+                # nothing about the others. Live measurement: ``/m`` died with
+                # ``ConnectionResetError 10054`` while ``clients5`` answered 200
+                # through the same proxy seconds later.
+                _record_endpoint_failure(key)
+                last_error = exc
+                last_detail = f"{type(exc).__name__}: {exc}"
+                logger.debug("Google endpoint %s unreachable: %s", url, last_detail)
+                continue
+            last_response = response
+            if result:
+                _record_endpoint_success(key)
+                with self._rate_limit_lock:
+                    self._rate_limit_streak = 0  # 成功一次即清零，容忍偶发限流
+                if kind != "scraper":
+                    logger.debug(
+                        "Google /m blocked; translation served by fallback %s", url
+                    )
+                return remove_control_characters(result)
+            # 200 但解析不出结果 = 验证码页/空响应，同样按端点失败处理。
+            _record_endpoint_failure(key)
+            last_detail = detail or "blocked"
+            logger.debug("Google endpoint %s unavailable: %s", url, last_detail)
+        if skipped:
+            last_detail += f" ({skipped} endpoint(s) skipped while cooling down)"
+        # Every endpoint failed. If any endpoint actually answered, treat it as
+        # blocking (429/CAPTCHA) and retry via tenacity; sustained blocking is a
+        # hard failure. If none answered, surface the transport error. Never
+        # return the source text (that used to be cached and silently produce a
+        # fully untranslated document).
+        if last_response is not None:
+            self._record_rate_limit(last_response, last_detail)
+            raise requests.HTTPError(
+                "Google Translate is rate-limited (HTTP 429 / CAPTCHA blocked) on "
+                f"all endpoints: {last_detail}",
+                response=last_response,
+            )
+        assert last_error is not None
+        raise last_error
 
 
 class BingTranslator(BaseTranslator):
     # https://github.com/immersive-translate/old-immersive-translate/blob/6df13da22664bea2f51efe5db64c63aca59c4e79/src/background/translationService.js
     name = "bing"
     lang_map = {"zh": "zh-Hans"}
+    #: 网页版 Bing 同样按 IP 限流；与 Google 保持同一安全下限。
+    default_rpm = 60.0
+    #: ttranslatev3 单请求只收 1000 字（旧实现直接截断）。
+    max_input_chars = 1000
+    #: sid/token 的有效期（秒）。Bing 的 AbusePrevention token 本身有时限，
+    #: 保守取 5 分钟；服务端一旦拒绝立即失效并重取，绝不带着坏 token 重试。
+    _SID_TTL = 300.0
 
     def __init__(
         self, lang_in, lang_out, model, ignore_cache=False, envs=None, **kwargs
@@ -532,6 +1024,10 @@ class BingTranslator(BaseTranslator):
         self.headers = {
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",  # noqa: E501
         }
+        #: (expires_at, url, ig, iid, key, token)；每段都重新抓 125KB 翻译页
+        #: 是纯浪费（实测一次 4.9s），token 在有效期内可复用。
+        self._sid_lock = threading.Lock()
+        self._sid_cache = None
 
     @property
     def session(self) -> "requests.Session":
@@ -543,31 +1039,67 @@ class BingTranslator(BaseTranslator):
     def find_sid(self):
         response = self.session.get(self.endpoint, timeout=HTTP_TIMEOUT)
         response.raise_for_status()
-        url = response.url[:-10]
-        ig = re.findall(r"\"ig\":\"(.*?)\"", response.text)[0]
-        iid = re.findall(r"data-iid=\"(.*?)\"", response.text)[-1]
-        key, token = re.findall(
-            r"params_AbusePreventionHelper\s=\s\[(.*?),\"(.*?)\",", response.text
-        )[0]
-        return url, ig, iid, key, token
+        return self._parse_sid(response.text, response.url)
 
+    @staticmethod
+    def _parse_sid(page: str, final_url: str):
+        """从翻译页解析 (url, ig, iid, key, token)；格式变化时给出可读错误。"""
+        ig = re.findall(r"\"ig\":\"(.*?)\"", page)
+        iid = re.findall(r"data-iid=\"(.*?)\"", page)
+        key_token = re.findall(
+            r"params_AbusePreventionHelper\s=\s\[(.*?),\"(.*?)\",", page
+        )
+        if not (ig and iid and key_token):
+            # 旧实现直接 [0] 取值，页面一改就是 IndexError，看不出是格式变了。
+            raise ValueError(
+                "Bing translator page format changed "
+                f"(len={len(page)}): ig={len(ig)} iid={len(iid)} "
+                f"key/token={len(key_token)}"
+            )
+        return final_url[:-10], ig[0], iid[-1], key_token[0][0], key_token[0][1]
+
+    def _get_sid(self, force: bool = False):
+        with self._sid_lock:
+            cached = self._sid_cache
+            if not force and cached and cached[0] > time.time():
+                return cached[1:]
+            sid = self.find_sid()
+            self._sid_cache = (time.time() + self._SID_TTL,) + tuple(sid)
+            return sid
+
+    def _invalidate_sid(self) -> None:
+        with self._sid_lock:
+            self._sid_cache = None
+
+    @_provider_retry()
     def do_translate(self, text):
         text = text[:1000]  # bing translate max length
-        url, ig, iid, key, token = self.find_sid()
-        response = self.session.post(
-            f"{url}ttranslatev3?IG={ig}&IID={iid}",
-            data={
-                "fromLang": self.lang_in,
-                "to": self.lang_out,
-                "text": text,
-                "token": token,
-                "key": key,
-            },
-            headers=self.headers,
-            timeout=HTTP_TIMEOUT,
-        )
-        response.raise_for_status()
-        return response.json()[0]["translations"][0]["text"]
+        last_error: Optional[Exception] = None
+        for attempt in (1, 2):
+            url, ig, iid, key, token = self._get_sid(force=attempt == 2)
+            try:
+                response = self.session.post(
+                    f"{url}ttranslatev3?IG={ig}&IID={iid}",
+                    data={
+                        "fromLang": self.lang_in,
+                        "to": self.lang_out,
+                        "text": text,
+                        "token": token,
+                        "key": key,
+                    },
+                    headers=self.headers,
+                    timeout=HTTP_TIMEOUT,
+                )
+                if response.status_code in (401, 403, 429):
+                    # token 失效/被限流：下一次必须重取，不能复用。
+                    self._invalidate_sid()
+                response.raise_for_status()
+                return response.json()[0]["translations"][0]["text"]
+            except (requests.RequestException, ValueError) as exc:
+                last_error = exc
+                self._invalidate_sid()
+        assert last_error is not None
+        raise last_error
 
 
 class DeepLTranslator(BaseTranslator):
@@ -586,11 +1118,45 @@ class DeepLTranslator(BaseTranslator):
         auth_key = self.envs["DEEPL_AUTH_KEY"]
         self.client = deepl.Translator(auth_key)
 
+    @_provider_retry()
     def do_translate(self, text):
         response = self.client.translate_text(
             text, target_lang=self.lang_out, source_lang=self.lang_in
         )
         return response.text
+
+    @_provider_retry()
+    def translate_batch(self, texts: list[str]) -> list[str]:
+        """DeepL 原生批量：一次请求最多 50 段，其余语义与逐条一致。"""
+        items = list(texts)
+        results: list = [None] * len(items)
+        misses = []
+        for i, text in enumerate(items):
+            cached = self.cache.get(text)
+            if cached is not None:
+                results[i] = cached
+            else:
+                misses.append((i, text))
+        for start in range(0, len(misses), 50):
+            group = misses[start : start + 50]
+            _throttle(self.default_rpm, self.name)
+            began = time.perf_counter()
+            try:
+                translated = self.client.translate_text(
+                    [text for _, text in group],
+                    target_lang=self.lang_out,
+                    source_lang=self.lang_in,
+                )
+            except Exception as exc:
+                _record_engine_call(
+                    self.name, time.perf_counter() - began, "error", str(exc)
+                )
+                raise
+            _record_engine_call(self.name, time.perf_counter() - began, "ok")
+            for (i, text), result in zip(group, translated):
+                results[i] = result.text
+                self.cache.set(text, result.text)
+        return [r if r is not None else items[i] for i, r in enumerate(results)]
 
 
 class DeepLXTranslator(BaseTranslator):
@@ -621,6 +1187,7 @@ class DeepLXTranslator(BaseTranslator):
             session.proxies.update(self._proxy)
         return session
 
+    @_provider_retry()
     def do_translate(self, text):
         response = self.session.post(
             self.endpoint,
@@ -671,6 +1238,7 @@ class OllamaTranslator(BaseTranslator):
         self.prompt_template = prompt
         self.add_cache_impact_parameters("temperature", self.options["temperature"])
 
+    @_provider_retry()
     def do_translate(self, text: str) -> str:
         if (max_token := len(text) * 5) > self.options["num_predict"]:
             self.options["num_predict"] = max_token
@@ -714,6 +1282,7 @@ class XinferenceTranslator(BaseTranslator):
         self.prompttext = prompt
         self.add_cache_impact_parameters("temperature", self.options["temperature"])
 
+    @_provider_retry()
     def do_translate(self, text):
         maxlen = max(2000, len(text) * 5)
         for model in self.model.split(";"):
@@ -794,6 +1363,7 @@ class OpenAITranslator(BaseTranslator):
         self.client = _get_openai_client(
             base_url=base_url or self.envs["OPENAI_BASE_URL"],
             api_key=api_key or self.envs["OPENAI_API_KEY"],
+            proxy=_resolve_translator_proxy(self.envs),
         )
         self.prompttext = prompt
         self.add_cache_impact_parameters("temperature", self.options["temperature"])
@@ -807,15 +1377,7 @@ class OpenAITranslator(BaseTranslator):
         stream_val = self.envs.get("OPENAI_STREAM", "true").lower()
         self.stream = stream_val == "true"
 
-    @retry(
-        retry=retry_if_exception_type(openai.RateLimitError),
-        stop=stop_after_attempt(100),
-        wait=wait_exponential(multiplier=1, min=1, max=15),
-        before_sleep=lambda retry_state: logger.warning(
-            f"RateLimitError, retrying in {retry_state.next_action.sleep} seconds... "
-            f"(Attempt {retry_state.attempt_number}/100)"
-        ),
-    )
+    @_provider_retry(attempts=6)
     def do_translate(self, text) -> str:
         response = self.client.chat.completions.create(
             model=self.model,
@@ -882,11 +1444,13 @@ class AzureOpenAITranslator(BaseTranslator):
             model=model,
             api_version=api_version,
             api_key=api_key,
+            proxy=_resolve_translator_proxy(self.envs),
         )
         self.prompttext = prompt
         self.add_cache_impact_parameters("temperature", self.options["temperature"])
         self.add_cache_impact_parameters("prompt", self.prompt("", self.prompttext))
 
+    @_provider_retry()
     def do_translate(self, text) -> str:
         response = self.client.chat.completions.create(
             model=self.model,
@@ -961,6 +1525,23 @@ class ZhipuTranslator(OpenAITranslator):
         self.prompttext = prompt
         self.add_cache_impact_parameters("prompt", self.prompt("", self.prompttext))
 
+    @staticmethod
+    def _error_code(exc: Exception) -> str:
+        """Extract the Zhipu error code from an OpenAI SDK exception body.
+
+        智谱的错误体形如 ``{"error": {"code": "1301", ...}}``。此前这里解析的是
+        尚未赋值的 ``response`` 变量：一旦真的收到 BadRequestError 就抛
+        ``UnboundLocalError``，把原始错误掩盖掉，1301 的「不可修复」处理也永远
+        走不到。
+        """
+        body = getattr(exc, "body", None)
+        if isinstance(body, dict):
+            err = body.get("error")
+            if isinstance(err, dict) and err.get("code") is not None:
+                return str(err["code"])
+        return ""
+
+    @_provider_retry()
     def do_translate(self, text) -> str:
         try:
             response = self.client.chat.completions.create(
@@ -969,12 +1550,9 @@ class ZhipuTranslator(OpenAITranslator):
                 messages=self.prompt(text, self.prompttext),
             )
         except openai.BadRequestError as e:
-            if (
-                json.loads(response.choices[0].message.content.strip())["error"]["code"]
-                == "1301"
-            ):
+            if self._error_code(e) == "1301":
                 return "IRREPARABLE TRANSLATION ERROR"
-            raise e
+            raise
         return response.choices[0].message.content.strip()
 
 
@@ -1065,6 +1643,64 @@ class GeminiTranslator(OpenAITranslator):
         self.add_cache_impact_parameters("prompt", self.prompt("", self.prompttext))
 
 
+class AnthropicTranslator(BaseTranslator):
+    # https://docs.anthropic.com/en/api/messages
+    name = "anthropic"
+    envs = {
+        "ANTHROPIC_API_KEY": None,
+        "ANTHROPIC_MODEL": "claude-sonnet-4-5",
+        "ANTHROPIC_BASE_URL": "https://api.anthropic.com",
+        "ANTHROPIC_MAX_TOKENS": "4096",
+    }
+    CustomPrompt = True
+
+    def __init__(
+        self, lang_in, lang_out, model, envs=None, prompt=None, ignore_cache=False
+    ):
+        self.set_envs(envs)
+        if not model:
+            model = self.envs["ANTHROPIC_MODEL"]
+        super().__init__(lang_in, lang_out, model, ignore_cache)
+        self._session_local = threading.local()
+        self._proxy = _resolve_translator_proxy(envs)
+        self.endpoint = self.envs["ANTHROPIC_BASE_URL"].rstrip("/") + "/v1/messages"
+        self.headers = {
+            "x-api-key": self.envs["ANTHROPIC_API_KEY"] or "",
+            "anthropic-version": "2023-06-01",
+            "content-type": "application/json",
+        }
+        self.prompttext = prompt
+        self.add_cache_impact_parameters("prompt", self.prompt("", self.prompttext))
+
+    @property
+    def session(self) -> "requests.Session":
+        session = _thread_local_session(self)
+        if self._proxy:
+            session.proxies.update(self._proxy)
+        return session
+
+    @_provider_retry()
+    def do_translate(self, text) -> str:
+        response = self.session.post(
+            self.endpoint,
+            headers=self.headers,
+            json={
+                "model": self.model,
+                "max_tokens": int(self.envs.get("ANTHROPIC_MAX_TOKENS") or 4096),
+                "temperature": 0,
+                "messages": self.prompt(text, self.prompttext),
+            },
+            timeout=HTTP_TIMEOUT,
+        )
+        response.raise_for_status()
+        data = response.json()
+        return "".join(
+            part.get("text", "")
+            for part in data.get("content") or []
+            if part.get("type") == "text"
+        ).strip()
+
+
 class AzureTranslator(BaseTranslator):
     # https://github.com/Azure/azure-sdk-for-python
     name = "azure"
@@ -1089,6 +1725,7 @@ class AzureTranslator(BaseTranslator):
         logger = logging.getLogger("azure.core.pipeline.policies.http_logging_policy")
         logger.setLevel(logging.WARNING)
 
+    @_provider_retry()
     def do_translate(self, text) -> str:
         response = self.client.translate(
             body=[text],
@@ -1097,6 +1734,40 @@ class AzureTranslator(BaseTranslator):
         )
         translated_text = response[0].translations[0].text
         return translated_text
+
+    @_provider_retry()
+    def translate_batch(self, texts: list[str]) -> list[str]:
+        """Azure 原生批量：一次请求最多 100 段。"""
+        items = list(texts)
+        results: list = [None] * len(items)
+        misses = []
+        for i, text in enumerate(items):
+            cached = self.cache.get(text)
+            if cached is not None:
+                results[i] = cached
+            else:
+                misses.append((i, text))
+        for start in range(0, len(misses), 100):
+            group = misses[start : start + 100]
+            _throttle(self.default_rpm, self.name)
+            began = time.perf_counter()
+            try:
+                responses = self.client.translate(
+                    body=[text for _, text in group],
+                    from_language=self.lang_in,
+                    to_language=[self.lang_out],
+                )
+            except Exception as exc:
+                _record_engine_call(
+                    self.name, time.perf_counter() - began, "error", str(exc)
+                )
+                raise
+            _record_engine_call(self.name, time.perf_counter() - began, "ok")
+            for (i, text), response in zip(group, responses):
+                translated = response.translations[0].text
+                results[i] = translated
+                self.cache.set(text, translated)
+        return [r if r is not None else items[i] for i, r in enumerate(results)]
 
 
 class TencentTranslator(BaseTranslator):
@@ -1138,6 +1809,7 @@ class TencentTranslator(BaseTranslator):
         resp: _TextTranslateResponse = self.client.TextTranslate(self.req)
         return resp.TargetText
 
+    @_provider_retry()
     def do_translate(self, text):
         if len(text) <= self._MAX_CHARS:
             return self._translate_chunk(text)
@@ -1179,6 +1851,7 @@ class AnythingLLMTranslator(BaseTranslator):
         }
         self.prompttext = prompt
 
+    @_provider_retry()
     def do_translate(self, text):
         messages = self.prompt(text, self.prompttext)
         payload = {
@@ -1216,6 +1889,7 @@ class DifyTranslator(BaseTranslator):
         self.api_url = self.envs["DIFY_API_URL"]
         self.api_key = self.envs["DIFY_API_KEY"]
 
+    @_provider_retry()
     def do_translate(self, text):
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -1283,7 +1957,7 @@ class ArgosTranslator(BaseTranslator):
 
     def translate(self, text: str, ignore_cache: bool = False):
         # Translate
-        import argotranslate.translate  # noqa: F401
+        import argostranslate.translate  # noqa: F401
 
         installed_languages = (
             argostranslate.translate.get_installed_languages()  # noqa: F821
@@ -1297,6 +1971,47 @@ class ArgosTranslator(BaseTranslator):
         translation = from_lang.get_translation(to_lang)
         translatedText = translation.translate(text)
         return translatedText
+
+
+class LibreTranslateTranslator(BaseTranslator):
+    # https://libretranslate.com/docs/
+    name = "libretranslate"
+    envs = {
+        "LIBRETRANSLATE_URL": "http://127.0.0.1:5000",
+        "LIBRETRANSLATE_API_KEY": None,
+    }
+
+    def __init__(
+        self, lang_in, lang_out, model, envs=None, ignore_cache=False, **kwargs
+    ):
+        self.set_envs(envs)
+        super().__init__(lang_in, lang_out, model, ignore_cache)
+        self._session_local = threading.local()
+        self._proxy = _resolve_translator_proxy(envs)
+        self.endpoint = self.envs["LIBRETRANSLATE_URL"].rstrip("/") + "/translate"
+
+    @property
+    def session(self) -> "requests.Session":
+        session = _thread_local_session(self)
+        if self._proxy:
+            session.proxies.update(self._proxy)
+        return session
+
+    @_provider_retry()
+    def do_translate(self, text):
+        payload = {
+            "q": text,
+            # LibreTranslate 用主语言子标签（zh 而不是 zh-CN）
+            "source": (self.lang_in or "auto").split("-")[0],
+            "target": (self.lang_out or "en").split("-")[0],
+            "format": "text",
+        }
+        api_key = self.envs.get("LIBRETRANSLATE_API_KEY")
+        if api_key:
+            payload["api_key"] = api_key
+        response = self.session.post(self.endpoint, json=payload, timeout=HTTP_TIMEOUT)
+        response.raise_for_status()
+        return (response.json() or {}).get("translatedText", "")
 
 
 class GrokTranslator(OpenAITranslator):
@@ -1412,6 +2127,65 @@ class MiniMaxTranslator(OpenAITranslator):
             ignore_cache=ignore_cache,
         )
         self.options = {"temperature": 0.1}
+        # 覆盖 options 后必须重新登记缓存影响参数：超类已按 temperature=0
+        # 写进缓存键，与实际请求（0.1）不一致会让不同温度的译文互相串用。
+        self.add_cache_impact_parameters("temperature", self.options["temperature"])
+        self.prompttext = prompt
+
+
+class MoonshotTranslator(OpenAITranslator):
+    # https://platform.moonshot.cn/docs
+    name = "moonshot"
+    envs = {
+        "MOONSHOT_API_KEY": None,
+        "MOONSHOT_MODEL": "kimi-k2-0905-preview",
+    }
+    CustomPrompt = True
+
+    def __init__(
+        self, lang_in, lang_out, model, envs=None, prompt=None, ignore_cache=False
+    ):
+        self.set_envs(envs)
+        base_url = "https://api.moonshot.cn/v1"
+        api_key = self.envs["MOONSHOT_API_KEY"]
+        if not model:
+            model = self.envs["MOONSHOT_MODEL"]
+        super().__init__(
+            lang_in,
+            lang_out,
+            model,
+            base_url=base_url,
+            api_key=api_key,
+            ignore_cache=ignore_cache,
+        )
+        self.prompttext = prompt
+
+
+class MistralTranslator(OpenAITranslator):
+    # https://docs.mistral.ai/api/
+    name = "mistral"
+    envs = {
+        "MISTRAL_API_KEY": None,
+        "MISTRAL_MODEL": "mistral-medium-latest",
+    }
+    CustomPrompt = True
+
+    def __init__(
+        self, lang_in, lang_out, model, envs=None, prompt=None, ignore_cache=False
+    ):
+        self.set_envs(envs)
+        base_url = "https://api.mistral.ai/v1"
+        api_key = self.envs["MISTRAL_API_KEY"]
+        if not model:
+            model = self.envs["MISTRAL_MODEL"]
+        super().__init__(
+            lang_in,
+            lang_out,
+            model,
+            base_url=base_url,
+            api_key=api_key,
+            ignore_cache=ignore_cache,
+        )
         self.prompttext = prompt
 
 
@@ -1459,6 +2233,7 @@ class OpenAIlikedTranslator(OpenAITranslator):
         stream_val = self.envs.get("OPENAILIKED_STREAM", "false").lower()
         self.stream = stream_val == "true"
 
+    @_provider_retry()
     def do_translate(self, text) -> str:
         """Override to support configurable streaming."""
         response = self.client.chat.completions.create(
@@ -1536,9 +2311,22 @@ class QwenMtTranslator(OpenAITranslator):
             "es": "Spanish",
             "it": "Italian",
         }
+        # GUI 传的是带地区的代码（默认目标语就是 zh-CN），直接查表会 KeyError。
+        # 先按完整代码、再按主语言子标签查；仍未知时原样返回，交给服务端判定
+        # （比在本地崩掉整条翻译链好）。
+        raw = str(input_lang or "").strip()
+        if raw in langdict:
+            return langdict[raw]
+        base = raw.split("-", 1)[0].lower()
+        for key, value in langdict.items():
+            if key.lower() == base:
+                return value
+        logger.warning(
+            "Qwen-MT has no language mapping for %r; passing it through", input_lang
+        )
+        return raw
 
-        return langdict[input_lang]
-
+    @_provider_retry()
     def do_translate(self, text) -> str:
         """
         Qwen-MT Model reqeust to send translation_options to the server.
@@ -1757,6 +2545,192 @@ class OpenCodeTranslator(BaseTranslator):
         return result
 
 
+class BaiduTranslator(OpenAITranslator):
+    # https://cloud.baidu.com/doc/qianfan-api/s/3m7of7vl5
+    name = "baidu"
+    envs = {
+        "BAIDU_API_KEY": None,
+        "BAIDU_MODEL": "ernie-4.5-turbo-128k",
+    }
+    CustomPrompt = True
+
+    def __init__(
+        self, lang_in, lang_out, model, envs=None, prompt=None, ignore_cache=False
+    ):
+        self.set_envs(envs)
+        base_url = "https://qianfan.baidubce.com/v2"
+        api_key = self.envs["BAIDU_API_KEY"]
+        if not model:
+            model = self.envs["BAIDU_MODEL"]
+        super().__init__(
+            lang_in,
+            lang_out,
+            model,
+            base_url=base_url,
+            api_key=api_key,
+            ignore_cache=ignore_cache,
+        )
+        self.prompttext = prompt
+
+
+class VolcanoTranslator(OpenAITranslator):
+    # https://www.volcengine.com/docs/82379
+    name = "volcano"
+    envs = {
+        "ARK_API_KEY": None,
+        # Ark 用“推理接入点 ID”（ep-...）或模型 ID，随账号而变，不给默认值。
+        "ARK_MODEL": None,
+    }
+    CustomPrompt = True
+
+    def __init__(
+        self, lang_in, lang_out, model, envs=None, prompt=None, ignore_cache=False
+    ):
+        self.set_envs(envs)
+        base_url = "https://ark.cn-beijing.volces.com/api/v3"
+        api_key = self.envs["ARK_API_KEY"]
+        if not model:
+            model = self.envs["ARK_MODEL"]
+        if not model:
+            raise ValueError(
+                "Volcano Ark requires a model: set ARK_MODEL (endpoint id) "
+                "or use -s volcano:<model>"
+            )
+        super().__init__(
+            lang_in,
+            lang_out,
+            model,
+            base_url=base_url,
+            api_key=api_key,
+            ignore_cache=ignore_cache,
+        )
+        self.prompttext = prompt
+
+
+class CohereTranslator(OpenAITranslator):
+    # https://docs.cohere.com/docs/openai-compatibility
+    name = "cohere"
+    envs = {
+        "COHERE_API_KEY": None,
+        "COHERE_MODEL": None,
+    }
+    CustomPrompt = True
+
+    def __init__(
+        self, lang_in, lang_out, model, envs=None, prompt=None, ignore_cache=False
+    ):
+        self.set_envs(envs)
+        base_url = "https://api.cohere.ai/compatibility/v1"
+        api_key = self.envs["COHERE_API_KEY"]
+        if not model:
+            model = self.envs["COHERE_MODEL"]
+        if not model:
+            raise ValueError(
+                "Cohere requires a model: set COHERE_MODEL or use -s cohere:<model>"
+            )
+        super().__init__(
+            lang_in,
+            lang_out,
+            model,
+            base_url=base_url,
+            api_key=api_key,
+            ignore_cache=ignore_cache,
+        )
+        self.prompttext = prompt
+
+
+class YoudaoTranslator(BaseTranslator):
+    # https://ai.youdao.com/DOCSIRMA/html/trans/api/wbfy/index.html
+    name = "youdao"
+    envs = {
+        "YOUDAO_APP_KEY": None,
+        "YOUDAO_APP_SECRET": None,
+    }
+    # 有道用 zh-CHS / zh-CHT 而不是 zh-CN；键必须小写（BaseTranslator 会 lower）。
+    lang_map = {
+        "zh": "zh-CHS",
+        "zh-cn": "zh-CHS",
+        "zh-tw": "zh-CHT",
+        "en": "en",
+        "ja": "ja",
+        "ko": "ko",
+        "fr": "fr",
+        "de": "de",
+        "es": "es",
+        "ru": "ru",
+        "pt": "pt",
+        "it": "it",
+        "vi": "vi",
+        "ar": "ar",
+        "th": "th",
+        "nl": "nl",
+        "pl": "pl",
+        "tr": "tr",
+        "uk": "uk",
+        "id": "id",
+    }
+
+    def __init__(
+        self, lang_in, lang_out, model, envs=None, ignore_cache=False, **kwargs
+    ):
+        self.set_envs(envs)
+        super().__init__(lang_in, lang_out, model, ignore_cache)
+        self._session_local = threading.local()
+        self._proxy = _resolve_translator_proxy(envs)
+        self.endpoint = "https://openapi.youdao.com/api"
+
+    @property
+    def session(self) -> "requests.Session":
+        session = _thread_local_session(self)
+        if self._proxy:
+            session.proxies.update(self._proxy)
+        return session
+
+    @staticmethod
+    def _truncate(text: str) -> str:
+        """有道签名规则：≤20 字原样，否则首 10 + 长度 + 尾 10。"""
+        return text if len(text) <= 20 else text[:10] + str(len(text)) + text[-10:]
+
+    @classmethod
+    def _sign(
+        cls, app_key: str, text: str, salt: str, curtime: str, app_secret: str
+    ) -> str:
+        raw = app_key + cls._truncate(text) + salt + curtime + app_secret
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    @_provider_retry()
+    def do_translate(self, text):
+        salt = str(uuid.uuid4())
+        curtime = str(int(time.time()))
+        payload = {
+            "q": text,
+            "from": self.lang_in,
+            "to": self.lang_out,
+            "appKey": self.envs["YOUDAO_APP_KEY"],
+            "salt": salt,
+            "sign": self._sign(
+                self.envs["YOUDAO_APP_KEY"],
+                text,
+                salt,
+                curtime,
+                self.envs["YOUDAO_APP_SECRET"],
+            ),
+            "signType": "v3",
+            "curtime": curtime,
+        }
+        response = self.session.post(self.endpoint, data=payload, timeout=HTTP_TIMEOUT)
+        response.raise_for_status()
+        data = response.json()
+        if str(data.get("errorCode", "0")) != "0":
+            raise ValueError(
+                f"Youdao error {data.get('errorCode')}: {data.get('msg') or ''}"
+            )
+        translated = data.get("translation") or []
+        if not translated:
+            raise ValueError("Youdao returned no translation")
+        return translated[0]
+
+
 def build_translator_registry() -> list:
     """全部已注册翻译器类（build_translator / API / GUI 共用的单一事实来源）。"""
     return [
@@ -1772,15 +2746,23 @@ def build_translator_registry() -> list:
         ModelScopeTranslator,
         SiliconTranslator,
         GeminiTranslator,
+        AnthropicTranslator,
         AzureTranslator,
         TencentTranslator,
+        BaiduTranslator,
+        YoudaoTranslator,
         DifyTranslator,
         AnythingLLMTranslator,
         ArgosTranslator,
+        LibreTranslateTranslator,
         GrokTranslator,
         GroqTranslator,
         DeepseekTranslator,
         MiniMaxTranslator,
+        MoonshotTranslator,
+        MistralTranslator,
+        VolcanoTranslator,
+        CohereTranslator,
         OpenAIlikedTranslator,
         QwenMtTranslator,
         X302AITranslator,
@@ -1788,14 +2770,10 @@ def build_translator_registry() -> list:
     ]
 
 
-def build_translator(
+def _build_single_translator(
     service, lang_in, lang_out, envs=None, prompt=None, ignore_cache=False
 ):
-    """按 service 名构造翻译器实例（如 "google"、"ollama:model"）。
-
-    模块级工厂，供正文翻译（TranslateConverter）与书签标题翻译复用。
-    未匹配的 service 名抛出 ValueError。
-    """
+    """按 service 名构造**单个**翻译器（不套故障转移链）。"""
     param = service.split(":", 1)
     service_name = param[0]
     service_model = param[1] if len(param) > 1 else None
@@ -1811,4 +2789,96 @@ def build_translator(
                 prompt=prompt,
                 ignore_cache=ignore_cache,
             )
-    raise ValueError("Unsupported translation service")
+    available = ", ".join(sorted(t.name for t in build_translator_registry()))
+    raise ValueError(
+        f"Unsupported translation service: {service_name!r} (available: {available})"
+    )
+
+
+def _fallback_engine_spec() -> str:
+    """备用引擎配置：ConfigManager > ``PDF2ZH_FALLBACK_ENGINES``（空 = 不启用）。"""
+    try:
+        configured = ConfigManager.get("fallback_engines", None)
+    except Exception:  # noqa: BLE001 -- 配置不可用不影响主流程
+        configured = None
+    return str(configured or os.environ.get("PDF2ZH_FALLBACK_ENGINES") or "").strip()
+
+
+def build_translator(
+    service, lang_in, lang_out, envs=None, prompt=None, ignore_cache=False
+):
+    """按 service 名构造翻译器实例（如 "google"、"ollama:model"）。
+
+    模块级工厂，供正文翻译（TranslateConverter）与书签标题翻译复用。
+    未匹配的 service 名抛出 ValueError。
+
+    配置了 ``PDF2ZH_FALLBACK_ENGINES``（或 ConfigManager ``fallback_engines``）
+    时返回故障转移链：主引擎失败自动切到备用引擎，见 :mod:`pdf2zh.failover`。
+    """
+    extra = _fallback_engine_spec()
+    if extra:
+        from pdf2zh.failover import FailoverTranslator, parse_engine_chain
+
+        specs = parse_engine_chain(service, extra)
+        if len(specs) > 1:
+            return FailoverTranslator(
+                specs,
+                factory=_build_single_translator,
+                lang_in=lang_in,
+                lang_out=lang_out,
+                envs=envs,
+                prompt=prompt,
+                ignore_cache=ignore_cache,
+            )
+    return _build_single_translator(
+        service, lang_in, lang_out, envs, prompt, ignore_cache
+    )
+
+
+# === 进程级翻译器复用 ===
+# TranslateConverter 每个 chunk 构造一次翻译器；自适应分块后一本书约 60 个
+# 块，构造开销（SSL/连接池/缓存对象/配置检查）随之线性放大。键包含所有影响
+# 行为的参数（含配置修订号），同键实例可安全复用：Session 按线程隔离、
+# 缓存本身线程安全、OpenAI client 官方保证线程安全。
+_SHARED_TRANSLATOR_MAX = 16
+_shared_translators: "OrderedDict[tuple, Any]" = OrderedDict()
+_shared_translators_lock = threading.Lock()
+
+
+def get_shared_translator(
+    service, lang_in, lang_out, envs=None, prompt=None, ignore_cache=False
+):
+    """构造或复用一个翻译器（进程内，有界 FIFO 淘汰）。
+
+    与 :func:`build_translator` 的区别只在缓存：需要“每次都是全新实例”的
+    调用方（测试、一次性探测）继续用 ``build_translator``。
+    """
+    key = (
+        str(service),
+        str(lang_in),
+        str(lang_out),
+        json.dumps(envs or {}, sort_keys=True, default=str),
+        str(prompt) if prompt is not None else "",
+        bool(ignore_cache),
+        _fallback_engine_spec(),
+        ConfigManager.revision(),
+    )
+    with _shared_translators_lock:
+        inst = _shared_translators.get(key)
+        if inst is not None:
+            _shared_translators.move_to_end(key)
+            return inst
+    # 构造在锁外：可能较慢（读配置、建 client）；同键并发最多重复构造一次，
+    # 后写入者覆盖前者，行为一致。
+    inst = build_translator(service, lang_in, lang_out, envs, prompt, ignore_cache)
+    with _shared_translators_lock:
+        _shared_translators[key] = inst
+        while len(_shared_translators) > _SHARED_TRANSLATOR_MAX:
+            _shared_translators.popitem(last=False)
+    return inst
+
+
+def _reset_shared_translators() -> None:
+    """清空复用表（测试隔离 / 配置热更新）。"""
+    with _shared_translators_lock:
+        _shared_translators.clear()

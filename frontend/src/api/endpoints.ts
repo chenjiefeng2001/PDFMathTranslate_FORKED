@@ -187,6 +187,70 @@ export function updateEngineEnvs(
   return api().request("PUT", `/api/engines/${encodeURIComponent(engineName)}/envs`, { envs });
 }
 
+/* ── 引擎自检 / 运行指标 ─────────────────────────────────────────── */
+
+export interface EngineMetrics {
+  name: string;
+  requests: number;
+  ok: number;
+  errors: number;
+  rate_limited: number;
+  cache_hits: number;
+  avg_latency_s: number;
+  last_error?: string;
+}
+
+export interface EngineTestResult {
+  ok: boolean;
+  engine: string;
+  latency_ms: number;
+  sample?: string;
+  error?: string;
+}
+
+/** 用一次真实请求探测引擎（用户主动触发；后端永远 200 + ok 字段）。 */
+export function testEngine(engineName: string): Promise<EngineTestResult> {
+  return api().request("POST", `/api/engines/${encodeURIComponent(engineName)}/test`, {});
+}
+
+export function getEngineMetrics(engineName: string): Promise<EngineMetrics> {
+  return api().get(`/api/engines/${encodeURIComponent(engineName)}/metrics`);
+}
+
+/* ── 翻译缓存维护 ───────────────────────────────────────────────── */
+
+export interface CacheStats {
+  db_path: string;
+  rows: number | null;
+  size_bytes: number;
+  size_mb: number;
+  memo_entries: number;
+}
+
+export interface CacheMaintenanceResult {
+  deleted: number;
+  before: CacheStats;
+  after: CacheStats;
+  vacuum?: boolean;
+}
+
+export function getCacheStats(): Promise<CacheStats> {
+  return api().get("/api/cache/stats");
+}
+
+/** 只保留最新 maxRows 行；vacuum 为真时额外归还磁盘空间（大库较慢）。 */
+export function pruneCache(
+  maxRows: number,
+  vacuum = false,
+): Promise<CacheMaintenanceResult> {
+  return api().request("POST", "/api/cache/prune", { max_rows: maxRows, vacuum });
+}
+
+/** 清空翻译缓存（不删除已生成的 PDF）。 */
+export function clearCache(): Promise<CacheMaintenanceResult> {
+  return api().request("DELETE", "/api/cache");
+}
+
 /* ── 翻译节流设置（设置抽屉） ──────────────────────────────────────── */
 
 export interface TranslationSettings {
@@ -194,11 +258,22 @@ export interface TranslationSettings {
   min_request_interval: number;
   /** 后端允许的上限（秒），UI 据此给出提示。 */
   max_request_interval: number;
-  /** 用户是否显式配过（决定回显"未设置还是 0"）。 */
+  /** 用户是否显式配过间隔（决定回显"未设置还是 0"）。 */
   configured: boolean;
+  /** 用户配置的每分钟请求数；0 = 显式不限速，未配置时看 configured_rpm。 */
+  max_requests_per_minute: number;
+  max_requests_per_minute_limit: number;
+  configured_rpm: boolean;
+  /** 匿名网页引擎在用户未配置时的默认 RPM（google/bing → 60）。 */
+  engine_default_rpm: Record<string, number>;
+  /** 备用引擎链（逗号分隔）；主引擎失败时按顺序切换。 */
+  fallback_engines: string;
+  fallback_engines_env: string;
   sources: {
     config: number | string | null;
     env: number | string | null;
+    rpm_config: number | string | null;
+    rpm_env: number | string | null;
   };
 }
 
@@ -206,13 +281,23 @@ export function getTranslationSettings(): Promise<TranslationSettings> {
   return api().get("/api/settings/translation");
 }
 
-/** 写入请求间隔（秒）。传 "" 或 null 表示清除，回到默认。 */
+/** 写入节流设置；间隔/RPM 传 "" 或 null 表示清除，回到引擎默认。 */
 export function updateTranslationSettings(
   interval: number | "" | null,
-): Promise<{ min_request_interval: number; effective: number }> {
-  return api().request("PUT", "/api/settings/translation", {
+  rpm?: number | "" | null,
+  fallbackEngines?: string | null,
+): Promise<{
+  min_request_interval: number;
+  max_requests_per_minute: number | null;
+  fallback_engines: string;
+  effective: number;
+}> {
+  const payload: Record<string, number | string> = {
     min_request_interval: interval ?? "",
-  });
+  };
+  if (rpm !== undefined) payload.max_requests_per_minute = rpm ?? "";
+  if (fallbackEngines !== undefined) payload.fallback_engines = fallbackEngines ?? "";
+  return api().request("PUT", "/api/settings/translation", payload);
 }
 
 /* ── 模型管理 / 可用性探测 ───────────────────────────────────────── */
@@ -271,6 +356,10 @@ export interface SelftestMagicpdfResult {
 
 export function selftestMagicpdf(): Promise<SelftestMagicpdfResult> {
   return api().get("/api/selftest/magicpdf");
+}
+
+export function pickDirectory(title?: string): Promise<{ path: string; error?: string }> {
+  return api().request("POST", "/api/pick-directory", { title: title ?? "" });
 }
 
 export interface MineruSetupStatus {

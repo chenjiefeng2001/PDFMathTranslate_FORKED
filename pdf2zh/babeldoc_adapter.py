@@ -28,6 +28,7 @@ import asyncio
 import inspect
 import logging
 import os
+import threading
 from string import Template
 from typing import Any, Callable, Dict, List, Optional
 
@@ -153,6 +154,39 @@ def _resolve_prompt(prompt: Any) -> Optional[Template]:
         return None
 
 
+def _looks_rate_limited(exc: Any) -> bool:
+    """Match the translator/next-kernel rate-limit failures without importing them."""
+    if type(exc).__name__ == "TranslationRateLimitError":
+        return True
+    text = str(exc).lower()
+    return any(
+        marker in text
+        for marker in ("rate-limited", "rate limited", "http 429", "captcha")
+    )
+
+
+def _should_preflight(service: str) -> bool:
+    """Anonymous engines get a one-text health check before layout work starts.
+
+    ``PDF2ZH_BABELDOC_PREFLIGHT``: ``auto`` (default) = only google/bing,
+    ``1/true`` = every engine, ``0/false`` = disabled.
+    """
+    raw = (os.environ.get("PDF2ZH_BABELDOC_PREFLIGHT") or "auto").strip().lower()
+    if raw in ("0", "false", "off", "no"):
+        return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    return str(service or "").split(":", 1)[0].strip().lower() in {"google", "bing"}
+
+
+def _rate_limit_abort_streak() -> int:
+    raw = os.environ.get("PDF2ZH_BABELDOC_RATE_LIMIT_ABORT", "3")
+    try:
+        return max(1, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        return 3
+
+
 def make_babeldoc_translator(
     pdf2zh_translator: Any,
     lang_in: str,
@@ -168,6 +202,13 @@ def make_babeldoc_translator(
     paragraph pipeline through the plain ``translate`` path (pdf2zh engines
     are not LLM-prompt translators); ``llm_translate`` still works so the
     automatic term extractor's capability probe succeeds.
+
+    BabelDOC swallows every per-paragraph exception
+    (``il_translator.translate_paragraph`` → ``except Exception: return``), so
+    a rate-limited run otherwise "finishes" with an untranslated PDF. The
+    wrapper therefore keeps success/failure counters and aborts the pipeline
+    after a few consecutive rate-limit failures; the runner checks the
+    counters even if BabelDOC still produces output files.
     """
     from babeldoc.translator.translator import BaseTranslator as YadtBaseTranslator
 
@@ -187,10 +228,74 @@ def make_babeldoc_translator(
             self.ignore_cache = bool(ignore_cache)
             self.translate_call_count = 0
             self.translate_cache_call_count = 0
+            self._stats_lock = threading.Lock()
+            self.attempted = 0
+            self.succeeded = 0
+            self.failed = 0
+            self.rate_limit_failures = 0
+            self._rate_limit_streak = 0
+            self.upstream_aborted = False
+            self.abort_reason = ""
+            self.last_error: Optional[str] = None
+            #: Set by the runner once the BabelDOC config exists; cancels the
+            #: pipeline so we do not grind through thousands of paragraphs
+            #: after the exit IP is known to be blocked.
+            self.on_rate_limit_abort: Optional[Callable[[], None]] = None
 
         def add_cache_impact_parameters(self, k: str, v: Any) -> None:
             # Delegate to the pdf2zh engine's own cache impact tracking.
             return self._inner.add_cache_impact_parameters(k, v)
+
+        def _record_failure(self, exc: BaseException) -> None:
+            rate_limited = _looks_rate_limited(exc)
+            trigger_abort = False
+            with self._stats_lock:
+                self.failed += 1
+                self.last_error = f"{type(exc).__name__}: {exc}"[:500]
+                if rate_limited:
+                    self.rate_limit_failures += 1
+                    self._rate_limit_streak += 1
+                    if (
+                        self._rate_limit_streak >= _rate_limit_abort_streak()
+                        and not self.upstream_aborted
+                    ):
+                        self.upstream_aborted = True
+                        self.abort_reason = str(exc)
+                        trigger_abort = True
+                else:
+                    self._rate_limit_streak = 0
+            if trigger_abort:
+                logger.warning(
+                    "BabelDOC translation aborted after %d consecutive rate-limit "
+                    "failures: %s",
+                    self._rate_limit_streak,
+                    exc,
+                )
+                callback = self.on_rate_limit_abort
+                if callback is not None:
+                    try:
+                        callback()
+                    except Exception:  # noqa: BLE001 -- cancellation is best-effort
+                        logger.debug(
+                            "BabelDOC rate-limit abort callback failed", exc_info=True
+                        )
+
+        def _record_success(self) -> None:
+            with self._stats_lock:
+                self.succeeded += 1
+                self._rate_limit_streak = 0
+
+        def stats(self) -> Dict[str, Any]:
+            with self._stats_lock:
+                return {
+                    "attempted": self.attempted,
+                    "succeeded": self.succeeded,
+                    "failed": self.failed,
+                    "rate_limit_failures": self.rate_limit_failures,
+                    "upstream_aborted": self.upstream_aborted,
+                    "abort_reason": self.abort_reason,
+                    "last_error": self.last_error,
+                }
 
         def translate(
             self,
@@ -200,10 +305,46 @@ def make_babeldoc_translator(
         ) -> str:
             # BabelDOC calls translate(text, rate_limit_params=...); proxy to
             # the pdf2zh engine (own cache + do_translate pipeline).
+            with self._stats_lock:
+                self.attempted += 1
             try:
-                return self._inner.translate(text, ignore_cache=ignore_cache)
-            except TypeError:
-                return self._inner.translate(text)
+                try:
+                    result = self._inner.translate(text, ignore_cache=ignore_cache)
+                except TypeError:
+                    result = self._inner.translate(text)
+            except Exception as exc:
+                self._record_failure(exc)
+                raise
+            if result is None or not str(result).strip():
+                exc = ValueError("translator returned empty output")
+                self._record_failure(exc)
+                raise exc
+            self._record_success()
+            return result
+
+        def preflight(self) -> None:
+            """Translate a tiny text before BabelDOC spends time on layout.
+
+            BabelDOC performs its own health check only in the pdf2zh-next
+            kernel; the legacy adapter path did not, so a blocked exit IP was
+            discovered paragraph by paragraph (and swallowed). This surfaces
+            it as a task-level failure within seconds.
+            """
+            from pdf2zh.translator import TranslationRateLimitError
+
+            try:
+                result = self._inner.translate("Hello", ignore_cache=True)
+            except Exception as exc:
+                if _looks_rate_limited(exc):
+                    raise TranslationRateLimitError(
+                        f"{self.name} preflight is rate-limited "
+                        f"(HTTP 429 / CAPTCHA blocked): {exc}"
+                    ) from exc
+                raise RuntimeError(
+                    f"{self.name} preflight translation failed: {exc}"
+                ) from exc
+            if result is None or not str(result).strip():
+                raise RuntimeError(f"{self.name} preflight produced no output")
 
         def do_translate(
             self,
@@ -236,6 +377,43 @@ def make_babeldoc_translator(
         lang_out,
         ignore_cache,
     )
+
+
+def _raise_if_babeldoc_translation_failed(
+    translator: Any,
+    service: str,
+    user_cancelled: bool = False,
+) -> None:
+    """Task-level gate for failures BabelDOC swallows per paragraph."""
+    stats_fn = getattr(translator, "stats", None)
+    if stats_fn is None:
+        return
+    stats = stats_fn()
+    if stats.get("upstream_aborted"):
+        from pdf2zh.translator import TranslationRateLimitError
+
+        raise TranslationRateLimitError(
+            f"{service} translation is rate-limited (HTTP 429 / CAPTCHA blocked) — "
+            f"aborted after {stats.get('rate_limit_failures', 0)} failures "
+            f"({stats.get('succeeded', 0)}/{stats.get('attempted', 0)} segments "
+            "translated). 请更换代理节点，或在设置中降低 RPM 后重试。"
+        )
+    if user_cancelled:
+        return
+    if stats.get("attempted", 0) > 0 and stats.get("succeeded", 0) == 0:
+        last = stats.get("last_error") or "unknown error"
+        if stats.get("rate_limit_failures", 0) > 0:
+            from pdf2zh.translator import TranslationRateLimitError
+
+            raise TranslationRateLimitError(
+                f"{service} translated 0/{stats.get('attempted', 0)} segments; "
+                f"the service is rate-limited (HTTP 429 / CAPTCHA blocked). "
+                f"Last error: {last}"
+            )
+        raise RuntimeError(
+            f"{service} translated 0/{stats.get('attempted', 0)} segments; "
+            f"no usable translation was produced. Last error: {last}"
+        )
 
 
 def _build_doclayout_model(pdf_path: Optional[str] = None) -> Any:
@@ -391,6 +569,7 @@ def run_babeldoc_translation(
     cleanup_paths: List[str] = []
     result = None
     cancelled = False
+    yadt_translator = None
     default_output_dir = os.path.dirname(os.path.abspath(source_path))
     try:
         # BabelDOC requires an initialised cache folder before translating.
@@ -417,6 +596,10 @@ def run_babeldoc_translation(
             lang_out,
             ignore_cache,
         )
+        if _should_preflight(service):
+            # 在版面分析/OCR 之前先确认出口可用：被 429/验证码封死的任务应在
+            # 几秒内失败，而不是跑完整个排版流程后交付一份原文 PDF。
+            yadt_translator.preflight()
 
         # 把 OCR 模式开关解析成 BabelDOC 的三个互斥扫描版开关。
         from pdf2zh.babeldoc_ocr_mode import resolve_ocr_flags
@@ -467,6 +650,9 @@ def run_babeldoc_translation(
             glossaries=glossaries or None,
             report_interval=0.2,
         )
+        # BabelDOC 的段落翻译在工作线程池里跑；连续限流时直接触发它自己的
+        # 协作式取消，避免把剩余数千段继续磨成原文。
+        yadt_translator.on_rate_limit_abort = yadt_config.cancel_translation
 
         async def _drive() -> Optional[Any]:
             nonlocal cancelled
@@ -539,6 +725,13 @@ def run_babeldoc_translation(
                 pass
             cleanup_converted_pdf(path)
 
+    # BabelDOC swallows per-paragraph exceptions, so a "finished" run can have
+    # translated nothing. Gate on the wrapper's counters before returning any
+    # result files; upstream_aborted takes precedence even though it manifests
+    # as BabelDOC cancellation.
+    _raise_if_babeldoc_translation_failed(
+        yadt_translator, service, user_cancelled=cancelled
+    )
     if cancelled:
         raise _BabeldocCancelledError()
     if result is None:

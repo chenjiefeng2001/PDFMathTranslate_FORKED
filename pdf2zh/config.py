@@ -4,10 +4,63 @@ from threading import RLock  # 改成 RLock
 import os
 import copy
 
+from pdf2zh.secrets import is_protected, protect, unprotect
+
+#: 凭据类键名标记：只有这些值需要加密（模型名/URL/开关保持可读）。
+_SECRET_KEY_MARKERS = ("KEY", "TOKEN", "SECRET", "PASSWORD", "AUTH", "CREDENTIAL")
+
+
+def _looks_secret(key) -> bool:
+    upper = str(key or "").upper()
+    return any(marker in upper for marker in _SECRET_KEY_MARKERS)
+
+
+def _protect_envs(envs):
+    """落盘前加密凭据值（按键名判定；None/非字符串原样保留）。"""
+    return {
+        key: (
+            protect(value) if isinstance(value, str) and _looks_secret(key) else value
+        )
+        for key, value in (envs or {}).items()
+    }
+
+
+def _unprotect_envs(envs):
+    """读取后解密凭据值；返回新字典，避免调用方改到配置内存态。
+
+    所有字符串都过一遍 ``unprotect``（它只处理 ``dpapi:`` 前缀），这样即使
+    将来某个“不敏感”键名也被加密，读取侧仍然正确。
+    """
+    return {
+        key: (unprotect(value) if isinstance(value, str) else value)
+        for key, value in (envs or {}).items()
+    }
+
+
+def _migrate_plaintext_secrets(envs) -> bool:
+    """把已存在的明文凭据原地加密；返回是否有改动。
+
+    老用户的 key 是明文存的，不能要求他们“重新保存一次”才受保护：
+    启动时静默迁移一次即可（``protect`` 幂等，已加密的值不动）。
+    """
+    changed = False
+    for key, value in list((envs or {}).items()):
+        if (
+            isinstance(value, str)
+            and value
+            and _looks_secret(key)
+            and not is_protected(value)
+        ):
+            envs[key] = protect(value)
+            changed = changed or envs[key] != value
+    return changed
+
 
 class ConfigManager:
     _instance = None
     _lock = RLock()  # 用 RLock 替换 Lock，允许在同一个线程中重复获取锁
+    #: 配置修订号（见 _save_config / revision）
+    _revision = 0
 
     @classmethod
     def get_instance(cls):
@@ -30,6 +83,17 @@ class ConfigManager:
 
         # 这里不要再加锁，因为外层可能已经加了锁 (get_instance), RLock也无妨
         self._ensure_config_exists()
+        self._migrate_stored_secrets()
+
+    def _migrate_stored_secrets(self):
+        """把老配置里的明文凭据静默加密一次（``protect`` 幂等）。"""
+        migrated = False
+        for translator in self._config_data.get("translators", []) or []:
+            migrated = (
+                _migrate_plaintext_secrets(translator.get("envs") or {}) or migrated
+            )
+        if migrated:
+            self._save_config()
 
     def _ensure_config_exists(self, isInit=True):
         """确保配置文件存在，如果不存在则创建默认配置"""
@@ -58,6 +122,15 @@ class ConfigManager:
             cleaned_data = self._remove_circular_references(self._config_data)
             with self._config_path.open("w", encoding="utf-8") as f:
                 json.dump(cleaned_data, f, indent=4, ensure_ascii=False)
+            # 每次落盘都递增修订号：翻译器复用缓存（pdf2zh.translator.
+            # get_shared_translator）据此判断凭据/配置是否已变化，
+            # 避免“保存了新 key 却还在用旧实例”。
+            type(self)._revision += 1
+
+    @classmethod
+    def revision(cls) -> int:
+        """配置修订号（只增不减；任何落盘都会递增）。"""
+        return cls._revision
 
     def _remove_circular_references(self, obj, seen=None):
         """递归移除循环引用"""
@@ -129,40 +202,40 @@ class ConfigManager:
 
     @classmethod
     def get_translator_by_name(cls, name):
-        """根据 name 获取对应的 translator 配置"""
+        """根据 name 获取对应的 translator 配置（凭据已解密，返回新字典）"""
         instance = cls.get_instance()
         translators = instance._config_data.get("translators", [])
         for translator in translators:
             if translator.get("name") == name:
-                return translator["envs"]
+                return _unprotect_envs(translator.get("envs") or {})
         return None
 
     @classmethod
     def set_translator_by_name(cls, name, new_translator_envs):
-        """根据 name 设置或更新 translator 配置"""
+        """根据 name 设置或更新 translator 配置（凭据加密后再落盘）"""
         instance = cls.get_instance()
+        protected = _protect_envs(new_translator_envs)
         with instance._lock:
             translators = instance._config_data.get("translators", [])
             for translator in translators:
                 if translator.get("name") == name:
-                    translator["envs"] = copy.deepcopy(new_translator_envs)
+                    translator["envs"] = copy.deepcopy(protected)
                     instance._save_config()
                     return
-            translators.append(
-                {"name": name, "envs": copy.deepcopy(new_translator_envs)}
-            )
+            translators.append({"name": name, "envs": copy.deepcopy(protected)})
             instance._config_data["translators"] = translators
             instance._save_config()
 
     @classmethod
     def get_env_by_translatername(cls, translater_name, name, default=None):
-        """根据 name 获取对应的 translator 配置"""
+        """根据 name 获取对应的 translator 配置（返回解密后的值）"""
         instance = cls.get_instance()
         translators = instance._config_data.get("translators", [])
         for translator in translators:
             if translator.get("name") == translater_name.name:
-                if translator["envs"][name]:
-                    return translator["envs"][name]
+                stored = unprotect(translator["envs"].get(name))
+                if stored:
+                    return stored
                 else:
                     with instance._lock:
                         translator["envs"][name] = default

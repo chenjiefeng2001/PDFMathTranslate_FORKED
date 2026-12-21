@@ -214,6 +214,14 @@ def create_parser() -> argparse.ArgumentParser:
     )
 
     parse_params.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Custom REST/SSE API port for --api. Defaults to the "
+        "PDF2ZH_API_PORT env var or 11009.",
+    )
+
+    parse_params.add_argument(
         "--proxy",
         type=str,
         default="",
@@ -625,14 +633,18 @@ def main(args: list[str] | None = None) -> int:
     if parsed_args.api:
         import uvicorn
 
-        from pdf2zh.services.api import create_api_app
+        from pdf2zh.services.api import create_api_app, resolve_api_port
         from pdf2zh.services.runtime_singleton import get_runtime_service
 
         # CORS 仅对显式声明的源开启（如 Vite 5173 联调时设
         # allow_origins=["http://localhost:5173"]）；通配 "*" 已被入站
         # Host/Origin 守卫取代，防止网页 drive-by 访问本地 API。
         api_app = create_api_app(service=get_runtime_service())
-        uvicorn.run(api_app, host="127.0.0.1", port=11009)
+        uvicorn.run(
+            api_app,
+            host="127.0.0.1",
+            port=resolve_api_port(getattr(parsed_args, "port", None)),
+        )
         return 0
 
     if parsed_args.celery:

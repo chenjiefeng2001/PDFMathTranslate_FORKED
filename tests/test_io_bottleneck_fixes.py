@@ -108,6 +108,9 @@ class TestLegacyCacheRetry:
         _TranslationCache.create = staticmethod(fake_create)
         try:
             cache.set("hello", "世界")
+            from pdf2zh.cache import flush_translation_cache
+
+            flush_translation_cache()
             assert calls["ok"] is True
             assert calls["n"] == 2
         finally:

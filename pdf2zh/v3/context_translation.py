@@ -19,7 +19,10 @@
 from __future__ import annotations
 
 import json
+import threading
 from typing import Callable, Dict, Optional
+
+from pdf2zh.v3.paragraph_batch import PARA_BATCH_SEP
 
 from pdf2zh.v3.document_model import (
     DocumentModel,
@@ -79,6 +82,7 @@ def translate_document_context_aware(
     model: DocumentModel,
     ctx_translate_fn: Callable[[str, dict], str],
     glossary: Optional[DomainGlossary] = None,
+    thread: int = 1,
 ) -> dict:
     """文档级上下文翻译：策略 → 上下文 →（术语钉死→翻译→术语复检）。
 
@@ -94,30 +98,85 @@ def translate_document_context_aware(
         "context_used": 0,
         "glossary_hits": 0,
     }
+    stats_lock = threading.Lock()
+
+    # 收集待翻译块
+    pending = []
     for page in model.pages:
-        for i, block in enumerate(page.blocks):
+        for block in page.blocks:
             pol = block.metadata.get("translation_policy") or {}
             if pol.get("translate") is False:
-                stats["preserved"] += 1
+                with stats_lock:
+                    stats["preserved"] += 1
                 continue
             text = (pol.get("source_text") or block.text or "").strip()
             if not text:
-                stats["skipped"] += 1
+                with stats_lock:
+                    stats["skipped"] += 1
                 continue
             ctx = document_context_for(model, block)
-            stats["context_used"] += 1
             pinned = glossary.apply(text, domain=ctx.get("domain"))
-            if pinned != text:
-                stats["glossary_hits"] += 1
-            try:
-                translated = ctx_translate_fn(pinned, ctx) or pinned
-            except Exception as e:  # noqa: BLE001
-                translated = pinned
-            block.metadata["translated"] = translated
-            block.metadata["translated_same"] = translated == pinned
-            block.metadata["translate"] = True
-            block.metadata["context"] = ctx
+            hit = pinned != text
+            with stats_lock:
+                stats["context_used"] += 1
+                if hit:
+                    stats["glossary_hits"] += 1
+            pending.append((block, ctx, text, pinned, hit))
+
+    sep = PARA_BATCH_SEP
+
+    def _commit(block, ctx, text, pinned, translated, hit):
+        block.metadata["translated"] = translated or pinned
+        block.metadata["translated_same"] = (translated or pinned) == pinned
+        block.metadata["translate"] = True
+        block.metadata["context"] = ctx
+        with stats_lock:
             stats["translated"] += 1
+
+    def _process_one(block, ctx, text, pinned, hit):
+        try:
+            translated = ctx_translate_fn(pinned, ctx) or pinned
+        except Exception:  # noqa: BLE001
+            translated = pinned
+        _commit(block, ctx, text, pinned, translated, hit)
+
+    def _process_group(items):
+        if len(items) == 1:
+            b, ctx, text, pinned, hit = items[0]
+            _process_one(b, ctx, text, pinned, hit)
+            return
+        # 上下文一致的多块：尝试批量
+        ctx0 = items[0][1]
+        joined = sep.join(it[3] for it in items)
+        try:
+            out = ctx_translate_fn(joined, ctx0) or joined
+            parts = out.split(sep)
+            if len(parts) == len(items) and all((p or "").strip() for p in parts):
+                for it, part in zip(items, parts):
+                    _commit(it[0], it[1], it[2], it[3], part, it[4])
+                return
+        except Exception:  # noqa: BLE001
+            pass
+        for it in items:
+            _process_one(it[0], it[1], it[2], it[3], it[4])
+
+    # 按上下文分组
+    groups = {}
+    for it in pending:
+        ctx = it[1]
+        key = (ctx.get("type"), ctx.get("parent"), ctx.get("domain"))
+        groups.setdefault(key, []).append(it)
+
+    workers = max(1, int(thread or 1))
+    if workers <= 1 or len(groups) <= 1:
+        for g in groups.values():
+            _process_group(g)
+    else:
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            list(ex.map(_process_group, list(groups.values())))
+
     model.metadata["translation_context_stats"] = dict(stats)
     return stats
 

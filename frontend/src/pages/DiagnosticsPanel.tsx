@@ -13,6 +13,7 @@ import { Collapse, Descriptions, Empty, Space, Table, Tag } from "antd";
 import type { TableProps } from "antd";
 import { useTranslation } from "react-i18next";
 import type { TaskState } from "../api/types";
+import { hasDiagnostics } from "../utils/diagnostics";
 
 function asEntries(value: unknown): [string, unknown][] {
   if (value && typeof value === "object" && !Array.isArray(value)) {
@@ -65,26 +66,6 @@ function PageKeyedSection({
         ),
       }))}
     />
-  );
-}
-
-export function hasDiagnostics(task: TaskState): boolean {
-  /** 该任务是否有任何可展示的诊断数据。
-
-   *  Dashboard 的卡片显隐条件曾与本组件的 `hasAny` 各写一份，且只检查 4 个
-   *  字段（diagnostic_summary/report、heal_status、confidence_stats）——
-   *  于是只带 gate_verdicts / processor_reports / toc_ir_records / repair_records
-   *  的任务会**完全不显示**诊断卡片，而本组件明明为它们准备了渲染器。
-   *  导出这一个函数，让两处不可能再分叉。
-   */
-  return Boolean(
-    task.diagnostic_report ||
-      task.heal_status ||
-      (task.repair_records && task.repair_records.length > 0) ||
-      task.confidence_stats ||
-      task.gate_verdicts ||
-      task.processor_reports ||
-      task.toc_ir_records,
   );
 }
 

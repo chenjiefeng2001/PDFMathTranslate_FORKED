@@ -984,6 +984,21 @@ class TestOptimizedCacheLock(unittest.TestCase):
         self.assertFalse(os.path.exists(cache.lock_path))
         self.assertFalse(os.path.exists(self.final))
 
+    def test_run_lock_only_serializes_gpu_providers(self):
+        """CPU provider 的 ORT session.run 线程安全；只有 CUDA/DML 需要串行锁。"""
+        from pdf2zh.doclayout import _CUDA_RUN_LOCK, _run_lock_for
+
+        self.assertIsNot(
+            _run_lock_for(["CPUExecutionProvider"]),
+            _CUDA_RUN_LOCK,
+            "CPU 推理不该再被 CUDA 锁串行化",
+        )
+        self.assertIs(
+            _run_lock_for(["CUDAExecutionProvider", "CPUExecutionProvider"]),
+            _CUDA_RUN_LOCK,
+        )
+        self.assertIs(_run_lock_for(["DmlExecutionProvider"]), _CUDA_RUN_LOCK)
+
 
 if __name__ == "__main__":
     unittest.main()

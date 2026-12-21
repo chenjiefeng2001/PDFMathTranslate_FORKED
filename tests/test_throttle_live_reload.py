@@ -174,23 +174,22 @@ def test_running_task_picks_up_the_new_interval(monkeypatch, throttle_env, packe
         len(after) >= 4
     ), f"改动后的样本不足：{len(after)} —— 设置改了却没观察到后续请求"
 
-    # 判据用**跨度**而不是逐个间隔：逐个间隔要求"每一次都规整"，而满载机器上
-    # 单次请求被 GC / 线程调度拖延几十毫秒是常态；跨度只关心总时长，对个别
-    # 异常免疫。两者区分度依然巨大：不限速时 50 个请求总共几毫秒到几十毫秒，
-    # 限流到 0.25s 则要几秒。
-    span_before = before[-1] - before[0]
-    span_after = after[-1] - after[0]
+    # 判据用**逐次间隔的中位数**而不是总跨度：满载机器上单次请求可能被 GC /
+    # 线程调度（实测还有别的用例遗留的 daemon 线程在同一进程里加载 ONNX）
+    # 拖延数秒，总跨度对这种单点异常毫无免疫力。中位数只关心“典型节奏”：
+    # 改动前应接近 0，改动后应接近 interval，区分度依然巨大。
+    gaps_before = sorted(b - a for a, b in zip(before, before[1:]))
+    gaps_after = sorted(b - a for a, b in zip(after, after[1:]))
+    median_before = gaps_before[len(gaps_before) // 2]
+    median_after = gaps_after[len(gaps_after) // 2]
 
-    early_bound = interval * max(len(before) - 1, 1) * 0.5
-    assert span_before < early_bound, (
-        f"改动前就已经在节流了：{len(before)} 个请求铺开 {span_before:.3f}s，"
-        f"上限 {early_bound:.3f}s"
+    assert median_before < interval * 0.5, (
+        f"改动前就已经在节流了：{len(before)} 个请求的典型间隔 "
+        f"{median_before:.3f}s，上限 {interval * 0.5:.3f}s"
     )
-    floor = (len(after) - 1) * (interval - 0.05)
-    assert span_after >= floor, (
-        f"改动后没有按新间隔 {interval}s 走：{len(after)} 个请求只铺开 "
-        f"{span_after:.3f}s，期望至少 {floor:.3f}s"
-    )
+    assert (
+        median_after >= interval * 0.8
+    ), f"改动后没有按新间隔 {interval}s 走：典型间隔只有 {median_after:.3f}s"
 
 
 def test_settings_change_actually_takes_effect_mid_run(monkeypatch, throttle_env):
@@ -316,6 +315,6 @@ def test_cli_pipeline_goes_through_the_throttled_translate():
     assert (
         "translator.translate(" in src
     ), "管线不再调 translator.translate —— 节流（以及缓存）就被绕过去了"
-    assert "_throttle()" in (
+    assert "_throttle(" in (
         Path(__file__).resolve().parent.parent / "pdf2zh" / "translator.py"
     ).read_text(encoding="utf-8"), "translate 内部不再节流"

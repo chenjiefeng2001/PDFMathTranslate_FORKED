@@ -110,6 +110,90 @@ class TestHealthAndEngines:
                 assert set(item.keys()) == {"key", "configured"}
 
 
+class TestEngineProbe:
+    """引擎指标与连通性自检端点（GET metrics / POST test）。"""
+
+    def test_metrics_for_known_engine_starts_at_zero(self, monkeypatch):
+        client = _client(monkeypatch)
+        body = client.get("/api/engines/google/metrics").json()
+        assert body["name"] == "google"
+        assert body["requests"] == 0
+        assert body["ok"] == 0
+        assert body["rate_limited"] == 0
+        assert body["avg_latency_s"] == 0.0
+
+    def test_metrics_for_unknown_engine_is_404(self, monkeypatch):
+        client = _client(monkeypatch)
+        resp = client.get("/api/engines/does-not-exist/metrics")
+        assert resp.status_code == 404
+        assert "does-not-exist" in resp.json()["detail"]
+
+    def test_engine_test_reports_success(self, monkeypatch):
+        from pdf2zh import translator as tr
+
+        class _Fake:
+            def translate(self, text, ignore_cache=False):
+                assert text == "Hello"
+                assert ignore_cache is True
+                return "你好"
+
+        monkeypatch.setattr(tr, "build_translator", lambda *a, **k: _Fake())
+        client = _client(monkeypatch)
+        body = client.post("/api/engines/google/test").json()
+
+        assert body["ok"] is True
+        assert body["engine"] == "google"
+        assert body["sample"] == "你好"
+        assert body["latency_ms"] >= 0
+
+    def test_engine_test_failure_is_reported_not_raised(self, monkeypatch):
+        from pdf2zh import translator as tr
+
+        def _boom(*a, **k):
+            raise RuntimeError("missing api key")
+
+        monkeypatch.setattr(tr, "build_translator", _boom)
+        client = _client(monkeypatch)
+        resp = client.post("/api/engines/google/test")
+
+        assert resp.status_code == 200, "自检端点用 ok 字段表达失败，不返回 5xx"
+        body = resp.json()
+        assert body["ok"] is False
+        assert "missing api key" in body["error"]
+
+
+class TestCacheMaintenance:
+    """缓存维护端点：统计 / 裁剪 / 清空。"""
+
+    def test_stats(self, monkeypatch):
+        client = _client(monkeypatch)
+        body = client.get("/api/cache/stats").json()
+        assert "rows" in body
+        assert "size_bytes" in body
+        assert body["db_path"]
+
+    def test_prune_rejects_garbage(self, monkeypatch):
+        client = _client(monkeypatch)
+        assert (
+            client.post("/api/cache/prune", json={"max_rows": "abc"}).status_code == 400
+        )
+        assert client.post("/api/cache/prune", json={"max_rows": -1}).status_code == 400
+
+    def test_prune_and_clear(self, monkeypatch):
+        from pdf2zh.cache import TranslationCache
+
+        cache = TranslationCache("api-cache-test", {})
+        cache.set("hello", "你好")
+        client = _client(monkeypatch)
+
+        pruned = client.post("/api/cache/prune", json={"max_rows": 0}).json()
+        assert pruned["after"]["rows"] == 0
+
+        cache.set("again", "再来")
+        cleared = client.delete("/api/cache").json()
+        assert cleared["after"]["rows"] == 0
+
+
 class TestTranslationSettings:
     """节流间隔设置（GET/PUT /api/settings/translation）。
 
@@ -151,6 +235,20 @@ class TestTranslationSettings:
 
         assert resp.status_code == 200
         assert _request_interval() == 0.7, "设置没有即时生效，GUI 改了也白改"
+
+    def test_put_zero_interval_disables_engine_defaults(self, monkeypatch):
+        """显式 0 必须存下来：否则会被 Google/Bing 的默认 60 RPM 悄悄接管。"""
+        from pdf2zh.config import ConfigManager
+        from pdf2zh.translator import _MIN_REQUEST_INTERVAL_KEY, _request_interval
+
+        monkeypatch.delenv("PDF2ZH_MIN_REQUEST_INTERVAL", raising=False)
+        ConfigManager.set(_MIN_REQUEST_INTERVAL_KEY, None)
+        client = _client(monkeypatch)
+        resp = self._put(client, {"min_request_interval": 0})
+
+        assert resp.status_code == 200
+        assert _request_interval(60.0) == 0.0, "显式 0 应关闭引擎默认 RPM"
+        assert client.get("/api/settings/translation").json()["configured"] is True
 
     def test_put_accepts_numeric_string(self, monkeypatch):
         from pdf2zh.config import ConfigManager
@@ -242,6 +340,157 @@ class TestTranslationSettings:
 
         assert resp.status_code == 400
         assert "too large" in resp.json()["detail"]
+
+    # ------------------------------------------------------------------
+    # RPM：UI 的主要输入，间隔是它的等价形式
+    # ------------------------------------------------------------------
+    def test_get_reports_rpm_fields_and_engine_defaults(self, monkeypatch):
+        from pdf2zh.config import ConfigManager
+        from pdf2zh.translator import _MAX_REQUESTS_PER_MINUTE_KEY
+
+        monkeypatch.delenv("PDF2ZH_MAX_REQUESTS_PER_MINUTE", raising=False)
+        ConfigManager.set(_MAX_REQUESTS_PER_MINUTE_KEY, None)
+
+        client = _client(monkeypatch)
+        body = client.get("/api/settings/translation").json()
+
+        assert body["max_requests_per_minute"] == 0.0
+        assert body["configured_rpm"] is False
+        assert body["max_requests_per_minute_limit"] > 0
+        assert body["engine_default_rpm"]["google"] == 60
+        assert body["engine_default_rpm"]["bing"] == 60
+
+    def test_put_rpm_takes_effect_without_restart(self, monkeypatch):
+        """30 RPM = 每 2 秒一次，且必须立刻反映到限速器。"""
+        from pdf2zh.translator import _request_interval
+
+        monkeypatch.delenv("PDF2ZH_MIN_REQUEST_INTERVAL", raising=False)
+        monkeypatch.delenv("PDF2ZH_MAX_REQUESTS_PER_MINUTE", raising=False)
+        client = _client(monkeypatch)
+        resp = self._put(client, {"max_requests_per_minute": 30})
+
+        assert resp.status_code == 200
+        assert resp.json()["max_requests_per_minute"] == 30
+        assert _request_interval() == pytest.approx(2.0)
+
+    def test_put_rpm_zero_is_explicit_unlimited(self, monkeypatch):
+        from pdf2zh.translator import _request_interval
+
+        client = _client(monkeypatch)
+        self._put(client, {"max_requests_per_minute": 30})
+        assert _request_interval() == pytest.approx(2.0)
+
+        resp = self._put(client, {"max_requests_per_minute": 0})
+
+        assert resp.status_code == 200
+        assert _request_interval() == 0.0, "0 必须能关掉限速（含引擎默认值）"
+        assert client.get("/api/settings/translation").json()["configured_rpm"] is True
+
+    def test_put_clears_rpm(self, monkeypatch):
+        from pdf2zh.translator import _request_interval
+
+        client = _client(monkeypatch)
+        self._put(client, {"max_requests_per_minute": 30})
+        for empty in (
+            {"max_requests_per_minute": ""},
+            {"max_requests_per_minute": None},
+        ):
+            resp = self._put(client, empty)
+            assert resp.status_code == 200
+            assert _request_interval() == 0.0, f"清除失败：{empty}"
+            assert (
+                client.get("/api/settings/translation").json()["configured_rpm"]
+                is False
+            )
+
+    def test_put_interval_only_keeps_existing_rpm(self, monkeypatch):
+        """老客户端只发间隔字段时不能顺手把 RPM 清掉。"""
+        from pdf2zh.config import ConfigManager
+        from pdf2zh.translator import _MAX_REQUESTS_PER_MINUTE_KEY, _request_interval
+
+        client = _client(monkeypatch)
+        self._put(client, {"max_requests_per_minute": 30})
+        resp = self._put(client, {"min_request_interval": 0.1})
+
+        assert resp.status_code == 200
+        assert ConfigManager.get(_MAX_REQUESTS_PER_MINUTE_KEY) == 30
+        assert _request_interval() == pytest.approx(2.0), "更慢的 RPM 仍应生效"
+
+    def test_put_accepts_numeric_string_rpm(self, monkeypatch):
+        from pdf2zh.translator import _request_interval
+
+        client = _client(monkeypatch)
+        resp = self._put(client, {"max_requests_per_minute": "45"})
+
+        assert resp.status_code == 200
+        assert _request_interval() == pytest.approx(60 / 45)
+
+    @pytest.mark.parametrize("bad", ["abc", "-1", "999999"])
+    def test_put_rejects_garbage_rpm(self, monkeypatch, bad):
+        from pdf2zh.config import ConfigManager
+        from pdf2zh.translator import _MAX_REQUESTS_PER_MINUTE_KEY
+
+        ConfigManager.set(_MAX_REQUESTS_PER_MINUTE_KEY, None)
+        client = _client(monkeypatch)
+        resp = self._put(client, {"max_requests_per_minute": bad})
+
+        assert resp.status_code == 400, f"{bad!r} 应当被拒"
+        assert "max_requests_per_minute" in resp.json()["detail"]
+
+    def test_rpm_env_var_is_the_fallback(self, monkeypatch):
+        from pdf2zh.translator import _request_interval
+
+        monkeypatch.setenv("PDF2ZH_MAX_REQUESTS_PER_MINUTE", "60")
+        client = _client(monkeypatch)
+        body = client.get("/api/settings/translation").json()
+
+        assert _request_interval() == pytest.approx(1.0)
+        assert body["sources"]["rpm_env"] == "60"
+        assert body["configured_rpm"] is False
+
+    def test_config_rpm_beats_env(self, monkeypatch):
+        from pdf2zh.translator import _request_interval
+
+        monkeypatch.setenv("PDF2ZH_MAX_REQUESTS_PER_MINUTE", "30")
+        client = _client(monkeypatch)
+        resp = self._put(client, {"max_requests_per_minute": 60})
+
+        assert resp.status_code == 200
+        assert _request_interval() == pytest.approx(1.0), "GUI 的值应压过环境变量"
+
+    # ------------------------------------------------------------------
+    # 备用引擎链（故障转移）
+    # ------------------------------------------------------------------
+    def test_fallback_engines_roundtrip(self, monkeypatch):
+        client = _client(monkeypatch)
+        resp = self._put(client, {"fallback_engines": "bing, deepl"})
+
+        assert resp.status_code == 200
+        assert resp.json()["fallback_engines"] == "bing,deepl"
+        body = client.get("/api/settings/translation").json()
+        assert body["fallback_engines"] == "bing,deepl"
+
+    def test_fallback_engines_accepts_a_list(self, monkeypatch):
+        client = _client(monkeypatch)
+        resp = self._put(client, {"fallback_engines": ["bing", "deepl", "bing"]})
+
+        assert resp.status_code == 200
+        assert resp.json()["fallback_engines"] == "bing,deepl"
+
+    def test_fallback_engines_reject_unknown(self, monkeypatch):
+        client = _client(monkeypatch)
+        resp = self._put(client, {"fallback_engines": "nope"})
+
+        assert resp.status_code == 400
+        assert "nope" in resp.json()["detail"]
+
+    def test_fallback_engines_clear(self, monkeypatch):
+        client = _client(monkeypatch)
+        self._put(client, {"fallback_engines": "bing"})
+        resp = self._put(client, {"fallback_engines": ""})
+
+        assert resp.status_code == 200
+        assert resp.json()["fallback_engines"] == ""
 
 
 class TestSubmit:

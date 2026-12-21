@@ -7,6 +7,7 @@ import os
 import platform
 import threading
 import time
+from contextlib import nullcontext
 
 import cv2
 import numpy as np
@@ -96,6 +97,30 @@ def _wrap_providers_with_options(providers: list[str]) -> list:
 #: （见 doclayout_pseudocode.py:249-250）。本锁覆盖 OnnxModel.predict / predict_batch
 #: 的 session.run 调用，确保同一进程内只有一个 CUDA session 执行卷积。
 _CUDA_RUN_LOCK = threading.Lock()
+
+
+def _session_providers(session) -> list:
+    """ORT 会话的 provider 列表；测试替身没有该方法时按 CPU 处理。"""
+    try:
+        return list(session.get_providers())
+    except Exception:  # noqa: BLE001 -- 缺信息时退化为不串行（CPU 语义）
+        return []
+
+
+def _run_lock_for(providers):
+    """ORT ``session.run`` 的并发锁：只对 GPU provider 生效。
+
+    CUDA/DML 会话并发 Execute 会触发 CUDNN_BACKEND_API_FAILED（见
+    doclayout_pseudocode.py:249-250），必须串行；而 CPU provider 的
+    ``InferenceSession`` 是线程安全的，多线程推理可并行。此前无论
+    provider 是什么都拿同一把锁，CPU 上也把版面推理串行化了。
+
+    返回上下文管理器：GPU → 全局锁；CPU → nullcontext。
+    """
+    if any(str(p) != "CPUExecutionProvider" for p in (providers or [])):
+        return _CUDA_RUN_LOCK
+    return nullcontext()
+
 
 _preferred_backend: str | None = None
 
@@ -1314,7 +1339,7 @@ class OnnxModel(DocLayoutModel):
         new_h, new_w = pix.shape[2:]
 
         # Run inference
-        with _CUDA_RUN_LOCK:
+        with _run_lock_for(_session_providers(self.model)):
             preds = self.model.run(None, {"images": pix})[0]
 
         # Postprocess predictions
@@ -1399,7 +1424,7 @@ class OnnxModel(DocLayoutModel):
             h1, w1 = input_shapes[k]
             batch[k, :, :h1, :w1] = pix
 
-        with _CUDA_RUN_LOCK:
+        with _run_lock_for(_session_providers(self.model)):
             preds = self.model.run(None, {"images": batch})[0]  # [N, 300, 6]
 
         results = []

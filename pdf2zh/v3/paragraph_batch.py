@@ -29,6 +29,7 @@
 from __future__ import annotations
 
 import concurrent.futures
+import logging
 import os
 import queue
 import re
@@ -36,7 +37,14 @@ import threading
 import time
 from typing import Callable, List, Optional, Sequence
 
-__all__ = ["PARA_BATCH_SEP", "batch_translate_paragraphs", "make_batching_translate_fn"]
+log = logging.getLogger(__name__)
+
+__all__ = [
+    "PARA_BATCH_SEP",
+    "batch_translate_paragraphs",
+    "batch_translate_texts",
+    "make_batching_translate_fn",
+]
 
 #: 强分隔符（文本中出现概率极低；被 LLM 改写时还原校验失败 → 逐段回退）。
 PARA_BATCH_SEP = "\n\n=====PDF2ZH_PARAGRAPH_SEP=====\n\n"
@@ -75,6 +83,27 @@ def _batch_chars_budget() -> int:
         return 4000
 
 
+def _input_limit_of(fn) -> int:
+    """引擎单请求输入上限：函数属性优先，其次绑定方法的宿主对象。"""
+    limit = getattr(fn, "max_input_chars", None)
+    if limit is None:
+        limit = getattr(getattr(fn, "__self__", None), "max_input_chars", 0)
+    try:
+        return max(0, int(limit or 0))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _translate_one(text: str, translate_fn) -> str:
+    """单段翻译：空白原样返回，失败回落原文。"""
+    if not (text or "").strip():
+        return text
+    try:
+        return translate_fn(text) or text
+    except BaseException:  # noqa: BLE001 -- 单段失败不拖垮整批
+        return text
+
+
 def batch_translate_paragraphs(
     texts: List[str],
     font_sigs: List[str],
@@ -82,6 +111,8 @@ def batch_translate_paragraphs(
     safe_worker: Callable[[str, str], str],
     thread: int = 0,
     keep: Optional[Sequence[bool]] = None,
+    cache_get: Optional[Callable[[str, str], Optional[str]]] = None,
+    cache_set: Optional[Callable[[str, str, str], None]] = None,
 ) -> List[str]:
     """同页多段合并翻译，返回与 ``texts`` 同序的译文列表。
 
@@ -138,6 +169,15 @@ def batch_translate_paragraphs(
             continue  # 纯公式占位符段
         if toc_specs is not None and toc_specs[i] is not None:
             continue  # 目录行单独翻译（compose_toc_title 依赖原样输出）
+        # 缓存感知：已缓存段落直接回填，不参与打包，避免 joined 请求掩盖单段缓存命中。
+        if cache_get is not None:
+            try:
+                cached = cache_get(t, (font_sigs[i] if i < len(font_sigs) else ""))
+            except TypeError:
+                cached = cache_get(t)
+            if cached is not None:
+                news[i] = cached
+                continue
         packable.append(i)
 
     if len(packable) < 2:
@@ -172,11 +212,22 @@ def batch_translate_paragraphs(
             result = safe_worker(joined, "")
             parts = result.split(sep)
             if len(parts) == len(indices) and all(p.strip() for p in parts):
+                if cache_set is not None:
+                    for idx, part in zip(indices, parts):
+                        try:
+                            cache_set(
+                                texts[idx],
+                                part,
+                                (font_sigs[idx] if idx < len(font_sigs) else ""),
+                            )
+                        except TypeError:
+                            cache_set(texts[idx], part)
                 return indices, parts
         except Exception:  # noqa: BLE001 -- 失败统一逐段回退
             pass
         # 还原失败 / 服务异常 → 逐段回退（与逐段语义完全一致）
-        return indices, [safe_worker(texts[i], font_sigs[i]) for i in indices]
+        fallback = [safe_worker(texts[i], font_sigs[i]) for i in indices]
+        return indices, fallback
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         results = list(executor.map(_translate_batch, batches))
@@ -201,13 +252,18 @@ _BATCH_WAIT = 0.025
 _IDLE_EXIT = 300.0
 
 
-def _flush_batch(inner, batch, sep):
+def _flush_batch(inner, batch, sep, cache_set=None):
     """把一批文本合成一次请求，再按分隔符切回；任何不一致都整批逐段回落。"""
     if len(batch) == 1:
         text, ev, box = batch[0]
         try:
             box["ok"] = True
             box["result"] = inner(text)
+            if cache_set is not None:
+                try:
+                    cache_set(text, box["result"])
+                except TypeError:
+                    cache_set(text, box["result"], "")
         except BaseException as exc:  # noqa: BLE001
             box["ok"] = False
             box["error"] = exc
@@ -215,6 +271,20 @@ def _flush_batch(inner, batch, sep):
             ev.set()
         return
 
+    # 引擎若有原生批量接口（DeepL/Azure），优先用它：一次请求多段、
+    # 不依赖分隔符还原，也就没有“分隔符被改写 → 整批回退”的问题。
+    native_batch = getattr(inner, "translate_batch", None)
+    if callable(native_batch):
+        try:
+            results = native_batch([t for t, _ev, _box in batch])
+            if len(results) == len(batch):
+                for (_text, ev, box), part in zip(batch, results):
+                    box["ok"] = True
+                    box["result"] = part
+                    ev.set()
+                return
+        except BaseException:  # noqa: BLE001 -- 回落到分隔符合并
+            pass
     joined = sep.join(t for t, _ev, _box in batch)
     try:
         parts = inner(joined).split(sep)
@@ -225,6 +295,11 @@ def _flush_batch(inner, batch, sep):
             try:
                 box["ok"] = True
                 box["result"] = inner(text)
+                if cache_set is not None:
+                    try:
+                        cache_set(text, box["result"])
+                    except TypeError:
+                        cache_set(text, box["result"], "")
             except BaseException as exc:  # noqa: BLE001
                 box["ok"] = False
                 box["error"] = exc
@@ -232,6 +307,12 @@ def _flush_batch(inner, batch, sep):
                 ev.set()
         return
 
+    if cache_set is not None:
+        for (text, _ev, _box), part in zip(batch, parts):
+            try:
+                cache_set(text, part)
+            except TypeError:
+                cache_set(text, part, "")
     for (text, ev, box), part in zip(batch, parts):
         box["ok"] = True
         box["result"] = part
@@ -243,6 +324,8 @@ def make_batching_translate_fn(
     max_chars: int = 4000,
     wait: float = _BATCH_WAIT,
     enabled: bool = True,
+    cache_get: Optional[Callable[[str], Optional[str]]] = None,
+    cache_set: Optional[Callable[[str, str, str], None]] = None,
 ):
     """给 ``translate_fn`` 包一层动态批处理：并发到达的请求合并成一次调用。
 
@@ -268,6 +351,11 @@ def make_batching_translate_fn(
     sep = PARA_BATCH_SEP
     q: "queue.Queue" = queue.Queue()
     spawn_lock = threading.Lock()
+    # 引擎能力：合并文本不得超过单请求上限（含分隔符），否则必被截断/切分，
+    # 分隔符还原失败，整批还要多付一次请求。
+    _limit = _input_limit_of(inner)
+    if _limit > 0:
+        max_chars = min(max_chars, max(200, _limit - len(sep)))
 
     def _flusher():
         while True:
@@ -285,16 +373,19 @@ def make_batching_translate_fn(
             total = len(first[0])
             deadline = time.monotonic() + wait
             while total < max_chars:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
                 try:
-                    nxt = q.get_nowait()
-                    batch.append(nxt)
-                    total += len(nxt[0])
+                    # 阻塞到“下一条到达”或攒批窗口结束：此前是 2ms 忙等循环，
+                    # 每个批次空转最多 25ms（多任务时纯 CPU 消耗）。
+                    nxt = q.get(timeout=remaining)
                 except queue.Empty:
-                    if time.monotonic() >= deadline:
-                        break
-                    time.sleep(0.002)
+                    break
+                batch.append(nxt)
+                total += len(nxt[0])
             try:
-                _flush_batch(inner, batch, sep)
+                _flush_batch(inner, batch, sep, cache_set=cache_set)
             except BaseException:  # noqa: BLE001
                 # 兜底：任何漏网异常都不许把等结果的调用方永久挂住。挂住比报错糟得
                 # 多 —— 整篇翻译静默卡死，连"回落原文"的机会都没有。
@@ -325,6 +416,13 @@ def make_batching_translate_fn(
     def fn(text):
         if not (text or "").strip():
             return text  # 空白段原样保留：不发请求
+        if cache_get is not None:
+            try:
+                cached = cache_get(text)
+            except TypeError:
+                cached = cache_get(text, "")
+            if cached is not None:
+                return cached
         _ensure_flusher()
         ev = threading.Event()
         box: dict = {}
@@ -334,4 +432,48 @@ def make_batching_translate_fn(
             raise box["error"]
         return box["result"]
 
+    # 下游（list / TOC 渲染）拿到的仍是这个包装后的函数：把能力一起传下去，
+    # 它们在合并多段时才能继续守住同一上限。
+    fn.max_input_chars = max_chars
     return fn
+
+
+def batch_translate_texts(
+    texts: Sequence[str],
+    translate_fn: Optional[Callable[[str], str]],
+    sep: str = PARA_BATCH_SEP,
+) -> List[str]:
+    """把多段文本合并为一次翻译请求，返回同序译文；失败逐段回退。
+
+    用于 list item / TOC title 等"同块多次调用 translate_fn"的场景，把 N 次
+    请求压成 1 次。严格还原校验：切回段数不符或出现空段 → 逐段回退。
+    """
+    items = list(texts or [])
+    n = len(items)
+    if n == 0:
+        return []
+    if translate_fn is None:
+        return [t for t in items]
+    if n == 1:
+        return [_translate_one(items[0], translate_fn)]
+
+    joined = sep.join(items)
+    limit = _input_limit_of(translate_fn)
+    if limit > 0 and len(joined) > limit:
+        # 合并后超限：请求必被截断/切分，分隔符还原不了。直接逐段，
+        # 省掉一次注定失败的多余请求。
+        return [_translate_one(t, translate_fn) for t in items]
+    try:
+        parts = (translate_fn(joined) or joined).split(sep)
+        if len(parts) == n and all((p or "").strip() for p in parts):
+            # 探针校验：防止"整段包裹"类翻译器产生伪切分（每部分必须与逐段翻译一致）
+            try:
+                probe = translate_fn(items[0])
+            except BaseException:  # noqa: BLE001
+                probe = None
+            if probe is None or probe == parts[0]:
+                return [p for p in parts]
+    except BaseException:  # noqa: BLE001
+        pass
+    # 逐段回退
+    return [_translate_one(t, translate_fn) for t in items]

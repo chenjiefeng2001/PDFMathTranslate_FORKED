@@ -111,6 +111,10 @@ def test_flags_survive_next_kernel_validate(monkeypatch):
         from pdf2zh_next.config.model import PDFSettings
     except Exception:  # noqa: BLE001 -- 内核缺失时跳过集成验证
         pytest.skip("pdf2zh_next kernel not available")
+    if not hasattr(PDFSettings, "validate_settings"):
+        # vendored 内核可能落后于本测试假设的 API；没有该方法时集成约束
+        # 无从验证（此前在单独运行时 skip、被其他测试导入内核后反而 AttributeError）。
+        pytest.skip("pdf2zh_next kernel has no PDFSettings.validate_settings")
 
     for mode in ("auto", "on", "off"):
         ocr_w, auto_ocr, skip_scan = bom.resolve_ocr_flags(mode)

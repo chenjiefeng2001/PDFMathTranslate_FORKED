@@ -29,7 +29,7 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 #: 非空白字符。用于估 LaTeX 在文本里的占比。
 NONSPACE = re.compile(r"\S")
@@ -627,7 +627,12 @@ def _translate_workers(thread: int = 0) -> int:
 
 
 def translate_document(
-    model: DocumentModel, translate_fn, lang_out: str = "zh-CN", thread: int = 0
+    model: DocumentModel,
+    translate_fn,
+    lang_out: str = "zh-CN",
+    thread: int = 0,
+    cache_get: Optional[Callable[[str], Optional[str]]] = None,
+    cache_set: Optional[Callable[[str, str, str], None]] = None,
 ) -> dict:
     """Translation Pass：按翻译策略（TranslationPolicyPass 产出）翻译。
 
@@ -672,7 +677,10 @@ def translate_document(
 
         if _batch_enabled():
             translate_fn = make_batching_translate_fn(
-                translate_fn, max_chars=_batch_chars_budget()
+                translate_fn,
+                max_chars=_batch_chars_budget(),
+                cache_get=cache_get,
+                cache_set=cache_set,
             )
 
     # 先按文档序收集待译块：并发只作用于 translate_fn，块的遍历与统计仍是串行的。

@@ -7,13 +7,20 @@ TaskProgressEvent / RuntimeNoticeEvent（客户端无关，见 gui/events.py）�
     pdf2zh --api [--port 11009]
     python -m pdf2zh.services.api --port 11009
 
+端口优先级：命令行 ``--port`` > 环境变量 ``PDF2ZH_API_PORT`` > 11009。
+
 端点一览（与本文件的路由注册保持同步）：
     GET    /api/health                       健康检查（唯一免鉴权端点）
     GET    /api/engines                      引擎列表（envs 只回显是否已配置）
     GET    /api/engines/{name}/envs          引擎凭据明细（脱敏回显）
     PUT    /api/engines/{name}/envs          写入/清除用户级凭据（JSON body）
-    GET    /api/settings/translation         节流间隔现状（值/上限/生效来源）
-    PUT    /api/settings/translation         写入/清除节流间隔（JSON body）
+    GET    /api/engines/{name}/metrics       引擎运行指标（请求/失败/429/延迟）
+    POST   /api/engines/{name}/test          用一次真实请求探测引擎可用性
+    GET    /api/settings/translation         节流现状（间隔 / RPM / 上限 / 生效来源）
+    PUT    /api/settings/translation         写入/清除间隔与 RPM（JSON body）
+    GET    /api/cache/stats                  翻译缓存统计（行数 / 大小 / LRU）
+    POST   /api/cache/prune                  按保留行数裁剪旧缓存（可选 VACUUM）
+    DELETE /api/cache                       清空翻译缓存
 
     GET    /api/selftest/babeldoc            BabelDOC 导入链路自检
     GET    /api/selftest/magicpdf            MinerU/magic-pdf 可用性探测
@@ -29,6 +36,7 @@ TaskProgressEvent / RuntimeNoticeEvent（客户端无关，见 gui/events.py）�
     GET    /api/setup/mineru/cuda            CUDA torch 升级状态
     POST   /api/setup/jina                   后台构建 Jina OCR 隔离环境
     GET    /api/setup/jina                   Jina 构建状态
+    POST   /api/pick-directory               打开系统原生目录选择框（web 模式兜底）
 
     POST   /api/tasks                        提交任务（仅 multipart/form-data）
     GET    /api/tasks                        任务列表（摘要模式）
@@ -156,6 +164,33 @@ def _max_upload_bytes() -> int:
     except ValueError:
         mb = 200
     return max(1, mb) << 20
+
+
+#: REST/SSE API 默认端口，也是 ``PDF2ZH_API_PORT`` 未配置时的回落值。
+_DEFAULT_API_PORT = 11009
+
+
+def resolve_api_port(cli_port: Optional[int] = None) -> int:
+    """解析 REST/SSE API 监听端口：显式参数 > ``PDF2ZH_API_PORT`` > 11009。
+
+    桌面壳会挑一个动态空闲端口并通过 ``--port`` 传给后端，文档也承诺
+    ``pdf2zh --api --port N`` 与 ``PDF2ZH_API_PORT`` 生效。此前 CLI/模块入口
+    各自写死 11009，壳层注入 N 后前端连不上自己的后端，本地启动直接失败。
+    """
+    if cli_port is not None:
+        return int(cli_port)
+    raw = (os.environ.get("PDF2ZH_API_PORT") or "").strip()
+    if raw:
+        try:
+            port = int(raw)
+            if 1 <= port <= 65535:
+                return port
+        except ValueError:
+            pass
+        logger.warning(
+            "Ignoring invalid PDF2ZH_API_PORT=%r; using %d", raw, _DEFAULT_API_PORT
+        )
+    return _DEFAULT_API_PORT
 
 
 def _allowed_source_dirs() -> List[Path]:
@@ -614,8 +649,90 @@ def create_api_app(
         ]
         return {"name": name, "envs": envs}
 
+    @app.get("/api/engines/{name}/metrics")
+    def get_engine_metrics(name: str) -> Dict[str, Any]:
+        """引擎运行指标（本进程累计：请求/成功/失败/429/缓存命中/平均延迟）。
+
+        只报进程内数据：并行 worker 各有自己的计数（与限速器同一约束），
+        这里给出的是 API 进程这一份，用于判断“这个引擎在本地是否可用”。
+        """
+        from pdf2zh.translator import engine_metrics_snapshot
+
+        _engine_cls(name)
+        data = engine_metrics_snapshot().get(name)
+        if data is None:
+            return {
+                "name": name,
+                "requests": 0,
+                "ok": 0,
+                "errors": 0,
+                "rate_limited": 0,
+                "cache_hits": 0,
+                "avg_latency_s": 0.0,
+                "last_error": "",
+            }
+        return {"name": name, **data}
+
+    @app.post("/api/engines/{name}/test")
+    def test_engine(name: str) -> Dict[str, Any]:
+        """用一次真实请求探测引擎是否可用（用户主动触发，永远返回 200 + ok）。
+
+        走用户已保存的凭据 / 环境变量，翻译一句 ``Hello`` 且忽略缓存。
+        """
+        from pdf2zh.translator import build_translator
+
+        _engine_cls(name)
+        started = time.perf_counter()
+        try:
+            engine = build_translator(name, "en", "zh", envs=None, ignore_cache=True)
+            sample = engine.translate("Hello", ignore_cache=True)
+        except Exception as exc:  # noqa: BLE001 -- 自检端点用 ok 字段表达失败
+            return {
+                "ok": False,
+                "engine": name,
+                "error": f"{type(exc).__name__}: {exc}"[:500],
+                "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+            }
+        return {
+            "ok": True,
+            "engine": name,
+            "latency_ms": round((time.perf_counter() - started) * 1000, 1),
+            "sample": str(sample or "")[:200],
+        }
+
+    # ── 翻译缓存维护 ─────────────────────────────────────────────────────
+    # legacy 缓存没有淘汰机制（实测 1.28 GB / 547k 行）：这里给桌面端与运维
+    # 一个查看/裁剪/清空的入口，而不是逼用户手删 ~/.cache/pdf2zh。
+
+    @app.get("/api/cache/stats")
+    def get_cache_stats() -> Dict[str, Any]:
+        from pdf2zh.cache import cache_stats
+
+        return cache_stats()
+
+    @app.post("/api/cache/prune")
+    def prune_cache(payload: Dict[str, Any] | None = None) -> Dict[str, Any]:
+        """只保留最新的 ``max_rows`` 行；``vacuum`` 为真时归还磁盘空间。"""
+        from pdf2zh.cache import prune_translation_cache
+
+        data = payload or {}
+        try:
+            max_rows = int(data.get("max_rows", 200_000))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "max_rows must be an integer")
+        if max_rows < 0 or max_rows > 10_000_000:
+            raise HTTPException(400, "max_rows out of range (0..10000000)")
+        return prune_translation_cache(
+            max_rows=max_rows, vacuum=bool(data.get("vacuum", False))
+        )
+
+    @app.delete("/api/cache")
+    def clear_cache() -> Dict[str, Any]:
+        from pdf2zh.cache import clear_translation_cache
+
+        return clear_translation_cache()
+
     # ── 翻译节流设置（GUI 设置抽屉） ─────────────────────────────────────
-    #
     # 为什么值得单独开端点：请求次数就是 RPM。实测 325 页 / 1787 块、4 线程
     # 在 90 秒内发出 1367 个请求，匿名翻译端点直接回验证码页 + 429，整书翻成
     # 原文。打包负责减少请求次数，这里的间隔负责把剩下的请求摊平到出口 IP
@@ -626,6 +743,8 @@ def create_api_app(
     # 取的键**：桌面端是在进程起来之后才写配置的，导入期冻结的常量等于用户的
     # 设置永远不生效（只能重启进程）。
     _MAX_INTERVAL = 60.0
+    #: 6000 RPM = 每秒 100 次；再高对匿名端点毫无意义，也失去了保护意义。
+    _MAX_RPM = 6000
 
     def _interval_from_payload(raw) -> float:
         """解析间隔；0 表示不节流。非法输入抛 400，不静默吞掉。"""
@@ -644,11 +763,31 @@ def create_api_app(
             )
         return value
 
+    def _rpm_from_payload(raw) -> Optional[float]:
+        """解析 RPM。``None`` = 清除（回到引擎默认），``0`` = 显式不限速。"""
+        if raw in (None, ""):
+            return None
+        try:
+            value = float(str(raw).strip())
+        except (TypeError, ValueError):
+            raise HTTPException(400, "max_requests_per_minute must be a number")
+        if value < 0:
+            raise HTTPException(400, "max_requests_per_minute must not be negative")
+        if value > _MAX_RPM:
+            raise HTTPException(
+                400,
+                f"max_requests_per_minute too large: {value} " f"(max {_MAX_RPM})",
+            )
+        return value
+
     @app.get("/api/settings/translation")
     def get_translation_settings() -> Dict[str, Any]:
-        """当前生效的节流间隔（秒）。0 = 不节流。"""
+        """当前生效的节流设置。间隔 0 / RPM 0 都表示不限速。"""
         from pdf2zh.config import ConfigManager
         from pdf2zh.translator import (
+            _ENGINE_DEFAULT_RPM,
+            _MAX_REQUESTS_PER_MINUTE_ENV,
+            _MAX_REQUESTS_PER_MINUTE_KEY,
             _MIN_REQUEST_INTERVAL_ENV,
             _MIN_REQUEST_INTERVAL_KEY,
             _request_interval,
@@ -656,33 +795,106 @@ def create_api_app(
 
         raw = ConfigManager.get(_MIN_REQUEST_INTERVAL_KEY, None)
         env_raw = os.environ.get(_MIN_REQUEST_INTERVAL_ENV)
+        rpm_raw = ConfigManager.get(_MAX_REQUESTS_PER_MINUTE_KEY, None)
+        rpm_env = os.environ.get(_MAX_REQUESTS_PER_MINUTE_ENV)
+        fallback_raw = ConfigManager.get("fallback_engines", None)
+        fallback_env = os.environ.get("PDF2ZH_FALLBACK_ENGINES")
+        configured_rpm = rpm_raw not in (None, "")
+        rpm_value = 0.0
+        if configured_rpm:
+            try:
+                rpm_value = max(0.0, float(str(rpm_raw).strip()))
+            except (TypeError, ValueError):
+                rpm_value = 0.0
         return {
             "min_request_interval": _request_interval(),
             "max_request_interval": _MAX_INTERVAL,
             "configured": raw not in (None, ""),
+            "max_requests_per_minute": rpm_value,
+            "max_requests_per_minute_limit": _MAX_RPM,
+            "configured_rpm": configured_rpm,
+            # 匿名网页引擎在用户未配置时生效的默认 RPM，供 UI 如实展示
+            "engine_default_rpm": dict(_ENGINE_DEFAULT_RPM),
+            # 备用引擎链（主引擎失败时按顺序切换，见 pdf2zh.failover）
+            "fallback_engines": str(fallback_raw or ""),
+            "fallback_engines_env": str(fallback_env or ""),
             # 告诉用户这两个来源的当前值，免得"我改了没生效"查不到原因
             "sources": {
                 "config": raw,
                 "env": env_raw,
+                "rpm_config": rpm_raw,
+                "rpm_env": rpm_env,
             },
         }
 
     @app.put("/api/settings/translation")
     def update_translation_settings(payload: Dict[str, Any]) -> Dict[str, Any]:
-        """写入节流间隔（秒）。空值/null 清除用户设置，回到默认。"""
-        from pdf2zh.config import ConfigManager
-        from pdf2zh.translator import _MIN_REQUEST_INTERVAL_KEY, _request_interval
+        """写入节流设置。间隔/RPM 为空值或 null 时清除用户设置。
 
-        raw = payload.get("min_request_interval")
-        value = _interval_from_payload(raw)
-        if value > 0:
-            ConfigManager.set(_MIN_REQUEST_INTERVAL_KEY, value)
-        else:
+        RPM 显式 0 表示关闭（包括匿名引擎的默认值）；不传该键则保持原值，
+        这样老客户端只改间隔时不会误清 RPM。
+        """
+        from pdf2zh.config import ConfigManager
+        from pdf2zh.translator import (
+            _MAX_REQUESTS_PER_MINUTE_KEY,
+            _MIN_REQUEST_INTERVAL_KEY,
+            _request_interval,
+        )
+
+        interval_raw = payload.get("min_request_interval")
+        interval = _interval_from_payload(interval_raw)
+        if interval_raw in (None, ""):
+            # 空值 = 清除用户设置，回落到环境变量 / 引擎默认值。
             ConfigManager.set(_MIN_REQUEST_INTERVAL_KEY, None)
-        logger.info("translation throttle updated: %ss", value)
+        else:
+            # 显式 0 要存下来：它表示"不限速"，必须能关掉匿名引擎的默认 RPM。
+            ConfigManager.set(_MIN_REQUEST_INTERVAL_KEY, interval)
+
+        rpm: Optional[float] = None
+        if "max_requests_per_minute" in payload:
+            rpm = _rpm_from_payload(payload.get("max_requests_per_minute"))
+            ConfigManager.set(_MAX_REQUESTS_PER_MINUTE_KEY, rpm)
+
+        fallback: Optional[str] = None
+        if "fallback_engines" in payload:
+            raw_fallback = payload.get("fallback_engines")
+            if raw_fallback in (None, "", []):
+                ConfigManager.set("fallback_engines", None)
+            else:
+                parts = (
+                    raw_fallback
+                    if isinstance(raw_fallback, list)
+                    else str(raw_fallback).replace("|", ",").split(",")
+                )
+                from pdf2zh.translator import build_translator_registry
+
+                known = {cls.name for cls in build_translator_registry()}
+                specs: list[str] = []
+                for part in parts:
+                    spec = str(part or "").strip()
+                    if not spec:
+                        continue
+                    engine_name = spec.split(":", 1)[0].lower()
+                    if engine_name not in known:
+                        raise HTTPException(
+                            400, f"unknown fallback engine: {engine_name}"
+                        )
+                    if spec not in specs:
+                        specs.append(spec)
+                fallback = ",".join(specs) or None
+                ConfigManager.set("fallback_engines", fallback)
+        logger.info(
+            "translation throttle updated: interval=%ss rpm=%s fallback=%s",
+            interval,
+            rpm,
+            fallback,
+        )
         return {
-            "min_request_interval": value,
+            "min_request_interval": interval,
             "max_request_interval": _MAX_INTERVAL,
+            "max_requests_per_minute": rpm,
+            "max_requests_per_minute_limit": _MAX_RPM,
+            "fallback_engines": fallback or "",
             # 回读一次：万一有别的来源（环境变量）盖着，让用户立刻看见
             "effective": _request_interval(),
         }
@@ -836,6 +1048,25 @@ def create_api_app(
             "mineru_cuda": mineru_cuda,
             "mineru_venv": mineru_venv,
         }
+
+    @app.post("/api/pick-directory")
+    def pick_directory(payload: Dict[str, Any] | None = None) -> Dict[str, Any]:
+        """打开系统原生目录选择对话框，返回绝对路径（web 模式兜底）。"""
+        title = ""
+        if isinstance(payload, dict):
+            title = str(payload.get("title") or "")
+        try:
+            import tkinter as tk
+            from tkinter import filedialog
+
+            root = tk.Tk()
+            root.withdraw()
+            root.attributes("-topmost", True)
+            path = filedialog.askdirectory(title=title or "Select directory")
+            root.destroy()
+            return {"path": path or ""}
+        except Exception as exc:  # noqa: BLE001
+            return {"path": "", "error": str(exc)}
 
     @app.post("/api/setup/mineru")
     def setup_mineru() -> Dict[str, Any]:
@@ -1066,12 +1297,18 @@ def create_api_app(
             batch_dir.mkdir(parents=True, exist_ok=True)
             cleanup_paths.append(str(batch_dir))
             used_names: set = set()
+            # 先统一规整文件名（同步、保持提交顺序），再并发落盘，
+            # 避免多文件上传时串行 I/O 成为瓶颈。
+            save_jobs: List[tuple[UploadFile, Path]] = []
             try:
                 for part in upload_parts:
                     safe_name = _safe_upload_name(part.filename, used_names)
                     dest = batch_dir / safe_name
-                    await _save_upload(part, dest)
-                    resolved_paths.append(str(dest))
+                    save_jobs.append((part, dest))
+                await asyncio.gather(
+                    *(_save_upload(part, dest) for part, dest in save_jobs)
+                )
+                resolved_paths.extend(str(dest) for _, dest in save_jobs)
             except Exception:
                 from pdf2zh.fs_utils import remove_path_robust
 
@@ -1554,7 +1791,7 @@ async def _event_stream(
                     return
                 # P2-3: 事件驱动唤醒为主,超时仅作兜底(保留旧 0.4s 心跳),
                 # 避免每连接每 0.4s 忙轮询空转。
-                svc.wait_task_signal(task_id, 0.4)
+                svc.wait_task_signal(task_id, _SSE_KEEPALIVE_SECONDS)
         except Exception:  # noqa: BLE001 -- 泵异常不应拖垮整个生成器
             logger.exception("SSE event pump failed for task %s", task_id)
 
@@ -1611,7 +1848,12 @@ def main() -> int:
 
     parser = argparse.ArgumentParser(description="Run the pdf2zh REST/SSE API server")
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--port", type=int, default=11009)
+    parser.add_argument(
+        "--port",
+        type=int,
+        default=None,
+        help="Port to listen on (default: PDF2ZH_API_PORT or 11009).",
+    )
     parser.add_argument(
         "--log-file",
         default="",
@@ -1619,6 +1861,7 @@ def main() -> int:
         "PDF2ZH_LOG_FILE env var when omitted.",
     )
     args = parser.parse_args()
+    port = resolve_api_port(args.port)
 
     # 服务端运行日志落盘（进程级，幂等；缺省走 PDF2ZH_LOG_FILE env）。
     try:
@@ -1629,7 +1872,7 @@ def main() -> int:
         pass
 
     app = create_api_app()
-    uvicorn.run(app, host=args.host, port=args.port)
+    uvicorn.run(app, host=args.host, port=port)
     return 0
 
 

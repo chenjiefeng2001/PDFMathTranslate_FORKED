@@ -42,6 +42,9 @@ class TranslationCache:
     LEGACY_DB_DIR = Path.home() / ".pdf2zh"
     MAX_ENTRIES = 50000
     MAX_AGE_DAYS = 30
+    #: 每 N 次写入检查一次容量上限。COUNT(*) 不进写入热路径
+    #: （并行 worker 每段都会写缓存）。
+    LIMIT_CHECK_EVERY = 256
 
     @classmethod
     def resolve_default_db_path(cls) -> str:
@@ -109,6 +112,7 @@ class TranslationCache:
         # Sharing one sqlite3.Connection across threads concurrently raises
         # sqlite3.InterfaceError: "bad parameter or other API misuse".
         self._lock = threading.Lock()
+        self._writes_since_limit_check = 0
         # timeout + busy_timeout make concurrent writes from multiple processes
         # (parallel page workers) wait for the SQLite file lock instead of
         # failing immediately with "database is locked".
@@ -188,7 +192,10 @@ class TranslationCache:
                 (text_hash, text[:500], lang_in, lang_out, translation, time.time()),
             )
             self.conn.commit()
-            self._enforce_limits()
+            self._writes_since_limit_check += 1
+            if self._writes_since_limit_check >= self.LIMIT_CHECK_EVERY:
+                self._writes_since_limit_check = 0
+                self._enforce_limits()
 
     def clear(self):
         """Clear all cached translations."""

@@ -60,6 +60,17 @@ export class ApiError extends Error {
   }
 }
 
+/**
+ * 网关层（Vite 开发代理 / 反向代理 / 系统代理）连不上后端时的状态码。
+ * 本应用的 FastAPI 从不返回这些码，收到即说明后端进程不在或链路断了。
+ */
+export function isGatewayError(err: unknown): err is ApiError {
+  return (
+    err instanceof ApiError &&
+    (err.status === 502 || err.status === 503 || err.status === 504)
+  );
+}
+
 export function resolveApiBase(): string {
   if (typeof window !== "undefined") {
     const injected = window.__PDF2ZH_RUNTIME__?.apiBase;

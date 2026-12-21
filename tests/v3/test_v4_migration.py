@@ -112,7 +112,11 @@ class TestLegacyEngineAdapter:
     def test_discover(self):
         from pdf2zh.v3.translation_runtime import discover_legacy_engines
 
-        assert isinstance(discover_legacy_engines(), dict)
+        engines = discover_legacy_engines()
+        assert isinstance(engines, dict)
+        # BaseTranslator（name="base"）不是引擎：收进来会在 do_translate 才炸。
+        assert "base" not in engines
+        assert "google" in engines
 
     def test_unknown(self):
         from pdf2zh.v3.translation_runtime import LegacyEngineAdapter

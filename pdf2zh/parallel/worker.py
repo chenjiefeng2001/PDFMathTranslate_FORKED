@@ -18,6 +18,7 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 from asyncio import CancelledError
 from typing import Any, Dict, Optional
@@ -26,6 +27,23 @@ from pdf2zh.parallel.chunk import ChunkResult, ChunkTask
 from pdf2zh.parallel.errors import WorkerBootstrapError
 
 logger = logging.getLogger(__name__)
+
+#: 进程级共享的翻译缓存。worker 是长驻进程（暖池下还跨任务复用），
+#: 每个 chunk 都重开一次 SQLite 连接并做限额 COUNT 纯属浪费。
+_TRANSLATION_CACHE = None
+_TRANSLATION_CACHE_LOCK = threading.Lock()
+
+
+def _shared_translation_cache():
+    """返回本进程唯一的 TranslationCache（首次调用时创建）。"""
+    global _TRANSLATION_CACHE
+    with _TRANSLATION_CACHE_LOCK:
+        if _TRANSLATION_CACHE is None:
+            from pdf2zh.translation_cache import TranslationCache  # noqa: PLC0415
+
+            _TRANSLATION_CACHE = TranslationCache()
+        return _TRANSLATION_CACHE
+
 
 #: worker bootstrap 中 onnxruntime 导入失败的兜底提示
 _ORT_DLL_HINT = (
@@ -147,6 +165,14 @@ def init_worker_process(backend: Optional[str] = None) -> None:
     )
 
 
+def _chunk_source_bytes(task: ChunkTask) -> bytes:
+    """chunk 的 PDF 字节：优先读共享文件，兼容旧的 fp_bytes 契约。"""
+    if task.fp_path:
+        with open(task.fp_path, "rb") as fh:
+            return fh.read()
+    return task.fp_bytes
+
+
 def execute_chunk(task: ChunkTask) -> ChunkResult:
     """在 worker 进程内执行一个 chunk（迁移自 ``_translate_parallel_chunk``）。
 
@@ -194,8 +220,9 @@ def execute_chunk(task: ChunkTask) -> ChunkResult:
     translation_cache_obj = None
     try:
         # 从共享字节流重建文档（pickle-safe：worker 内打开）
-        doc_zh = _fitz.open(stream=task.fp_bytes, filetype="pdf")
-        doc_en = _fitz.open(stream=task.fp_bytes, filetype="pdf")
+        source_bytes = _chunk_source_bytes(task)
+        doc_zh = _fitz.open(stream=source_bytes, filetype="pdf")
+        doc_en = _fitz.open(stream=source_bytes, filetype="pdf")
 
         # 模型来自 initializer 设置的全局单例
         model = ModelInstance.value
@@ -216,9 +243,7 @@ def execute_chunk(task: ChunkTask) -> ChunkResult:
 
         if task.use_translation_cache and not task.ignore_cache:
             try:
-                from pdf2zh.translation_cache import TranslationCache  # noqa: PLC0415
-
-                translation_cache_obj = TranslationCache()
+                translation_cache_obj = _shared_translation_cache()
             except Exception:  # noqa: BLE001
                 pass
 
@@ -229,7 +254,7 @@ def execute_chunk(task: ChunkTask) -> ChunkResult:
 
         chunk_output = {}
         result = translate_patch(
-            _io.BytesIO(task.fp_bytes),
+            _io.BytesIO(source_bytes),
             pages=chunk_pages,
             doc_zh=doc_zh,
             doc_en=doc_en,
@@ -363,9 +388,9 @@ def execute_chunk(task: ChunkTask) -> ChunkResult:
                     document.close()
                 except Exception:
                     logger.debug("failed to close worker document", exc_info=True)
-        # 字体度量缓存与翻译缓存持有 native/DB 句柄：只靠 GC 回收会在长驻
-        # worker 进程里累积，必须显式关闭。
-        for holder in (text_metrics, translation_cache_obj):
+        # 字体度量缓存持有 native 句柄：只靠 GC 回收会在长驻 worker 进程里
+        # 累积，必须显式关闭。翻译缓存是进程级单例，随进程退出归还。
+        for holder in (text_metrics,):
             if holder is None:
                 continue
             values = holder.values() if isinstance(holder, dict) else (holder,)
@@ -376,3 +401,10 @@ def execute_chunk(task: ChunkTask) -> ChunkResult:
                         close()
                     except Exception:  # noqa: BLE001
                         logger.debug("failed to close worker cache", exc_info=True)
+        # 缓存写入是攒批提交的：chunk 结束前落盘，别让最后一批悬在 worker 里。
+        try:
+            from pdf2zh.cache import flush_translation_cache
+
+            flush_translation_cache()
+        except Exception:  # noqa: BLE001
+            logger.debug("failed to flush worker translation cache", exc_info=True)

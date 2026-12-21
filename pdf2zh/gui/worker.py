@@ -368,12 +368,34 @@ def _resolve_source_paths(
         import tempfile
         import urllib.request
 
+        # 流式下载 + 超时/体积上限，避免 urlretrieve 阻塞且无防护。
+        max_bytes = 200 * 1024 * 1024
+        tmp_name = None
         try:
             tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
-            urllib.request.urlretrieve(link_input, tmp.name)
-            paths.append(tmp.name)
+            tmp_name = tmp.name
+            tmp.close()
+            with urllib.request.urlopen(link_input, timeout=30) as resp:
+                total = 0
+                with open(tmp_name, "wb") as fh:
+                    while True:
+                        chunk = resp.read(1024 * 1024)
+                        if not chunk:
+                            break
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise ValueError("download exceeds size limit")
+                        fh.write(chunk)
+            paths.append(tmp_name)
         except Exception as exc:
             logger.warning("Failed to download URL %s: %s", link_input, exc)
+            if tmp_name:
+                try:
+                    import os
+
+                    os.remove(tmp_name)
+                except OSError:
+                    pass
     return paths
 
 

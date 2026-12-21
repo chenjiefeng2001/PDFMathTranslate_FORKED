@@ -217,6 +217,70 @@ class TestOpenAIlikedTranslator(unittest.TestCase):
         )
         self.assertIsNone(translator.envs["OPENAILIKED_API_KEY"])
 
+    def test_openai_client_opens_proxy_explicitly_and_keeps_llm_timeout(self):
+        """机器级 NO_PROXY 不能剥掉显式代理，同时别把 LLM 超时压成 5 秒。
+
+        很多机器的 NO_PROXY 会列出 api.openai.com / generativelanguage.googleapis.com，
+        不显式传 proxy 时 httpx 就直连，境外 API 于是超时。反过来，显式传
+        ``http_client`` 会让 OpenAI SDK 跳过自己的 600s 超时，所以超时必须一起带上。
+        """
+        import openai
+
+        from pdf2zh import translator as translator_module
+
+        created = []
+
+        class _FakeOpenAI:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+
+        real_openai = openai.OpenAI
+        openai.OpenAI = _FakeOpenAI
+        translator_module._openai_client_cache.clear()
+        try:
+            proxy = {"https": "http://127.0.0.1:7890"}
+            translator_module._get_openai_client(
+                "https://api.example.test/v1", "k", proxy
+            )
+            translator_module._get_openai_client(
+                "https://api.example.test/v1", "k", proxy
+            )
+            translator_module._get_openai_client(
+                "https://api.example.test/v1", "k", {"https": "http://127.0.0.1:7891"}
+            )
+        finally:
+            openai.OpenAI = real_openai
+            translator_module._openai_client_cache.clear()
+
+        self.assertEqual(len(created), 2, "同一代理应复用 client；换代理必须重建")
+        http_client = created[0]["http_client"]
+        self.assertIsNotNone(http_client)
+        self.assertEqual(http_client.timeout.read, 600.0)
+
+    def test_openai_client_without_proxy_keeps_sdk_defaults(self):
+        import openai
+
+        from pdf2zh import translator as translator_module
+
+        created = []
+
+        class _FakeOpenAI:
+            def __init__(self, **kwargs):
+                created.append(kwargs)
+
+        real_openai = openai.OpenAI
+        openai.OpenAI = _FakeOpenAI
+        translator_module._openai_client_cache.clear()
+        try:
+            translator_module._get_openai_client(
+                "https://api.example.test/v1", "k", None
+            )
+        finally:
+            openai.OpenAI = real_openai
+            translator_module._openai_client_cache.clear()
+
+        self.assertIsNone(created[0]["http_client"], "无代理时应沿用 SDK 默认客户端")
+
 
 class TestOllamaTranslator(unittest.TestCase):
     def test_do_translate(self):
@@ -313,6 +377,19 @@ class TestOllamaTranslator(unittest.TestCase):
             )
             self.assertIsNone(_resolve_translator_proxy())
 
+    def test_resolve_translator_proxy_accepts_all_proxy(self):
+        """只有 ALL_PROXY 的环境也要能走代理（部分代理客户端只导出这个）。"""
+        with mock.patch.dict(
+            "os.environ", {"ALL_PROXY": "socks5://127.0.0.1:1080"}, clear=True
+        ):
+            self.assertEqual(
+                _resolve_translator_proxy(),
+                {
+                    "http": "socks5://127.0.0.1:1080",
+                    "https": "socks5://127.0.0.1:1080",
+                },
+            )
+
     def test_google_session_proxy_and_bounded_timeout(self):
         with mock.patch.dict(
             "os.environ", {"PDF2ZH_PROXY": "http://127.0.0.1:7890"}, clear=False
@@ -355,8 +432,9 @@ class TestOllamaTranslator(unittest.TestCase):
                 m_get.return_value = self._rate_limited_response(429)
                 with self.assertRaises(requests.HTTPError):
                     t.do_translate("hello")
-                # 单块重试 3 次：不重试 = 旧缺陷复现
-                self.assertEqual(m_get.call_count, 3)
+                # 单块重试 3 次，每次把 /m + 全部 JSON 备用端点都试一遍：
+                # 不重试 = 旧缺陷复现；不试备用端点 = 又回到「/m 一挂全挂」。
+                self.assertEqual(m_get.call_count, 3 * (1 + len(t.json_endpoints)))
                 # 退避是真的在按策略安排（冻了时钟，但策略没被绕过）
                 self.assertEqual(len(frozen.slept), 2, f"退避次数不对：{frozen.slept}")
                 self.assertEqual(frozen.slept[0], 2, "首等应是 wait 的 min=2")
@@ -381,7 +459,7 @@ class TestOllamaTranslator(unittest.TestCase):
             with mock.patch.object(t.session, "get") as m_get:
                 m_get.return_value = self._rate_limited_response(429)
                 err = None
-                # 每块 3 次尝试：跑到阈值就会从 HTTPError 切换到 RuntimeError
+                # 每块最多 3 轮 tenacity 重试，每轮遍历 scraper + JSON 端点
                 for _ in range(_GOOGLE_RATE_LIMIT_FAIL_FAST + 2):
                     try:
                         t.do_translate("hello")
@@ -394,9 +472,10 @@ class TestOllamaTranslator(unittest.TestCase):
                 self.assertIn("限流", str(err))
                 self.assertIn("代理", str(err))
                 # "fail fast" 的另一半：不该把阈值乘 3 的量都跑完
+                endpoints_per_attempt = 1 + len(GoogleTranslator.json_endpoints)
                 self.assertLessEqual(
                     m_get.call_count,
-                    (_GOOGLE_RATE_LIMIT_FAIL_FAST + 1) * 3,
+                    (_GOOGLE_RATE_LIMIT_FAIL_FAST + 1) * endpoints_per_attempt,
                     f"重试次数超出 fail-fast 预期：{m_get.call_count}",
                 )
 
@@ -410,6 +489,97 @@ class TestOllamaTranslator(unittest.TestCase):
             )
             self.assertEqual(t.do_translate("hello"), "Hallo")
         self.assertEqual(t._rate_limit_streak, 0)
+
+    @staticmethod
+    def _json_response(payload, status=200):
+        resp = mock.Mock(status_code=status, text=str(payload), headers={})
+        resp.json.return_value = payload
+        resp.raise_for_status.return_value = None
+        return resp
+
+    def test_google_falls_back_to_json_when_m_page_is_blocked(self):
+        """/m 被 429 封死时仍要能翻译 —— 这是本次线上故障的核心。
+
+        实测同一个代理出口：``translate.google.com/m`` 返回 429 +
+        ``/sorry/index``，而 ``clients5.google.com/translate_a/t`` 正常返回
+        JSON。旧实现没有备用端点，只能把整本书翻成原文。
+        """
+        t = GoogleTranslator("en", "zh", None, True)
+        with mock.patch.object(t.session, "get") as m_get:
+            m_get.side_effect = [
+                self._rate_limited_response(429),
+                self._json_response([["你好", "en"]]),
+            ]
+            self.assertEqual(t.do_translate("hello"), "你好")
+        self.assertEqual(m_get.call_count, 2)
+        self.assertEqual(t._rate_limit_streak, 0)
+
+    def test_google_unparseable_m_page_falls_back_to_json(self):
+        """200 + 验证码页（无结果节点）也必须走备用端点，而不是回落原文。"""
+        t = GoogleTranslator("en", "zh", None, True)
+        with mock.patch.object(t.session, "get") as m_get:
+            m_get.side_effect = [
+                mock.Mock(status_code=200, text="<html>sorry/index</html>", headers={}),
+                self._json_response([["Bonjour", "en"]]),
+            ]
+            self.assertEqual(t.do_translate("hello"), "Bonjour")
+
+    def test_google_connection_reset_on_m_still_falls_back_to_json(self):
+        """/m 在传输层就挂了（TLS/连接重置）时，备用端点仍必须被尝试。
+
+        实测线上：``translate.google.com/m`` 抛 ``ConnectionResetError(10054)``，
+        同一个代理下 ``clients5`` 200 正常。只捕获 HTTPError 会让连接异常直接
+        跳过整条备用链路。
+        """
+        t = GoogleTranslator("en", "zh", None, True)
+        with mock.patch.object(t.session, "get") as m_get:
+            m_get.side_effect = [
+                requests.ConnectionError("Connection aborted"),
+                self._json_response([["你好", "en"]]),
+            ]
+            self.assertEqual(t.do_translate("hello"), "你好")
+        self.assertEqual(m_get.call_count, 2)
+
+    def test_google_all_endpoints_unreachable_raises_transport_error(self):
+        """全部端点都连不上时应抛传输错误，而不是伪装成 429/返回原文。"""
+        t = GoogleTranslator("en", "zh", None, True)
+        with mock.patch.object(t.session, "get") as m_get:
+            m_get.side_effect = requests.ConnectionError("reset")
+            with self.assertRaises(requests.ConnectionError):
+                t.do_translate("hello")
+        self.assertEqual(m_get.call_count, 1 + len(t.json_endpoints))
+
+    def test_google_all_endpoints_blocked_raises_instead_of_source_text(self):
+        """所有端点都失败时必须上抛，绝不返回原文（否则会被缓存成"译文"）。"""
+        t = GoogleTranslator("en", "zh", None, True)
+        t.default_rpm = 0
+        written = []
+        t.cache = mock.Mock()
+        t.cache.get.return_value = None
+        t.cache.set.side_effect = lambda text, value: written.append((text, value))
+
+        with _frozen_backoff(GoogleTranslator.do_translate):
+            with mock.patch.object(t.session, "get") as m_get:
+                m_get.return_value = self._rate_limited_response(429)
+                with self.assertRaises(requests.HTTPError):
+                    t.translate("hello")
+                self.assertEqual(m_get.call_count, 3 * (1 + len(t.json_endpoints)))
+        self.assertEqual(written, [], "失败结果不能被写入翻译缓存")
+
+    def test_google_json_parser_handles_both_endpoint_shapes(self):
+        """clients5 与 translate.googleapis.com 的 JSON 嵌套层数不同。"""
+        clients5 = [["你好", "en"]]
+        gtx = [[["你好", "Hello", None, None, 10]], None, "en"]
+        self.assertEqual(GoogleTranslator._parse_json_result(clients5), "你好")
+        self.assertEqual(GoogleTranslator._parse_json_result(gtx), "你好")
+        multi = [["第一段", "en"], ["第二段", "en"]]
+        self.assertEqual(GoogleTranslator._parse_json_result(multi), "第一段第二段")
+        self.assertEqual(GoogleTranslator._parse_json_result({"unexpected": 1}), "")
+
+    def test_google_prefers_same_host_json_endpoint(self):
+        """``/m`` 被 CAPTCHA 封锁时，同域 JSON 端点实测可用且应优先尝试。"""
+        urls = [url for url, _, _ in GoogleTranslator.json_endpoints]
+        self.assertEqual(urls[0], "https://translate.google.com/translate_a/single")
 
 
 def test_rate_limit_hard_failure_escapes_the_retry_wrapper():
@@ -511,6 +681,553 @@ class TestSafeWorkerRateLimitPropagation(unittest.TestCase):
         from pdf2zh.translator import TranslationRateLimitError
 
         self.assertTrue(issubclass(TranslationRateLimitError, RuntimeError))
+
+
+class _FakeResponse:
+    """最小 requests.Response 替身：status/text/json/url/headers。"""
+
+    def __init__(
+        self,
+        status: int = 200,
+        text: str = "",
+        payload=None,
+        url: str = "https://example.test/",
+        headers=None,
+    ):
+        self.status_code = status
+        self.text = text
+        self._payload = payload
+        self.url = url
+        self.headers = headers or {}
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            err = requests.HTTPError(f"{self.status_code} Client Error")
+            err.response = self
+            raise err
+
+    def json(self):
+        return self._payload
+
+
+class TestProviderHardening(unittest.TestCase):
+    """服务商层回归：智谱异常路径、Qwen 语言映射、MiniMax 缓存键、
+    Bing sid 复用、Google 端点熔断。"""
+
+    @staticmethod
+    def _quiet_config():
+        """构造翻译器时不读写用户真实配置。"""
+        return (
+            mock.patch.object(
+                ConfigManager, "get_translator_by_name", return_value=None
+            ),
+            mock.patch.object(ConfigManager, "set_translator_by_name"),
+        )
+
+    def _make(self, cls, **kwargs):
+        from pdf2zh import translator as tr
+
+        get_patch, set_patch = self._quiet_config()
+        with get_patch, set_patch:
+            return getattr(tr, cls)(**kwargs)
+
+    # ── 智谱：1301 走“不可修复”，其他错误原样上抛 ────────────────────
+    def _bad_request(self, code: str):
+        import httpx
+        import openai
+
+        req = httpx.Request("POST", "http://test")
+        resp = httpx.Response(400, request=req)
+        return openai.BadRequestError(
+            "bad request", response=resp, body={"error": {"code": code}}
+        )
+
+    def test_zhipu_1301_is_irreparable(self):
+        t = self._make(
+            "ZhipuTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={"ZHIPU_API_KEY": "k"},
+        )
+        t.client = mock.Mock()
+        t.client.chat.completions.create.side_effect = self._bad_request("1301")
+        self.assertEqual(t.do_translate("hello"), "IRREPARABLE TRANSLATION ERROR")
+
+    def test_zhipu_other_bad_request_propagates(self):
+        import openai
+
+        t = self._make(
+            "ZhipuTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={"ZHIPU_API_KEY": "k"},
+        )
+        t.client = mock.Mock()
+        t.client.chat.completions.create.side_effect = self._bad_request("1213")
+        with self.assertRaises(openai.BadRequestError):
+            t.do_translate("hello")
+
+    # ── Qwen-MT：GUI 的带地区语言码不能再 KeyError ─────────────────────
+    def test_qwen_mt_accepts_regional_codes(self):
+        from pdf2zh.translator import QwenMtTranslator
+
+        self.assertEqual(QwenMtTranslator.lang_mapping("zh-CN"), "Chinese")
+        self.assertEqual(QwenMtTranslator.lang_mapping("zh-TW"), "Chinese")
+        self.assertEqual(QwenMtTranslator.lang_mapping("en"), "English")
+        # 未映射语言原样透传，交给服务端判定，而不是本地崩掉
+        self.assertEqual(QwenMtTranslator.lang_mapping("pt"), "pt")
+
+    # ── MiniMax：缓存键必须记录实际生效的温度 ──────────────────────────
+    def test_minimax_cache_key_records_effective_temperature(self):
+        t = self._make(
+            "MiniMaxTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={"MINIMAX_API_KEY": "k"},
+        )
+        self.assertEqual(t.options["temperature"], 0.1)
+        self.assertEqual(t.cache.params["temperature"], 0.1)
+
+    # ── Bing：sid 复用 + 被拒后刷新 ────────────────────────────────────
+    _BING_PAGE = (
+        '<html><script>{"ig":"ABC"}; data-iid="1"; '
+        'params_AbusePreventionHelper = [123,"tok",60000];</script></html>'
+    )
+
+    def _bing(self):
+        from pdf2zh.translator import BingTranslator
+
+        t = BingTranslator("en", "zh", None, ignore_cache=True)
+        t._proxy = None
+        fake = mock.Mock()
+        fake.proxies = {}
+        fake.get.return_value = _FakeResponse(
+            text=self._BING_PAGE, url="https://www.bing.com/translator"
+        )
+        fake.post.return_value = _FakeResponse(
+            payload=[{"translations": [{"text": "你好"}]}]
+        )
+        t._session_local.session = fake
+        return t, fake
+
+    def test_bing_reuses_sid_across_segments(self):
+        t, fake = self._bing()
+        self.assertEqual(t.do_translate("one"), "你好")
+        self.assertEqual(t.do_translate("two"), "你好")
+        self.assertEqual(fake.get.call_count, 1, "sid 页面不该每段重抓")
+        self.assertEqual(fake.post.call_count, 2)
+
+    def test_bing_refreshes_sid_after_rejection(self):
+        t, fake = self._bing()
+        t.do_translate("one")
+        # 400 = 非瞬时错误：统一重试策略不会重试，正好观察 token 失效逻辑。
+        fake.post.return_value = _FakeResponse(status=400)
+        with self.assertRaises(requests.HTTPError):
+            t.do_translate("two")
+        self.assertEqual(fake.get.call_count, 2, "token 被拒后必须重取")
+
+    def test_bing_page_format_change_is_a_readable_error(self):
+        t, fake = self._bing()
+        fake.get.return_value = _FakeResponse(text="<html>changed</html>")
+        with self.assertRaises(ValueError) as ctx:
+            t.do_translate("one")
+        self.assertIn("format changed", str(ctx.exception))
+
+    # ── Google：冷却中的端点不再每段重打 ──────────────────────────────
+    def test_google_skips_a_cooling_endpoint(self):
+        t = GoogleTranslator("en", "zh-CN", None, ignore_cache=True)
+        t.default_rpm = 0
+        fake = mock.Mock()
+        fake.proxies = {}
+        urls: list[str] = []
+        blocked = _FakeResponse(status=429, url="https://translate.google.com/m")
+        healthy = _FakeResponse(
+            payload=[[["你好", "Hello", None, None, 10]], None, "en"]
+        )
+
+        def _get(url, **kwargs):
+            urls.append(url)
+            return blocked if url == t.endpoint else healthy
+
+        fake.get.side_effect = _get
+        t._session_local.session = fake
+
+        self.assertEqual(t._translate_once("hello"), "你好")
+        self.assertEqual(t._translate_once("hello"), "你好")
+        self.assertEqual(urls.count(t.endpoint), 1, "/m 冷却期间不该再被请求")
+        self.assertGreater(urls.count(t.json_endpoints[0][0]), 0)
+
+
+class TestNewProviders(unittest.TestCase):
+    """新增服务商：Anthropic（原生 Messages API）、Moonshot、Mistral、LibreTranslate。"""
+
+    def _make(self, cls, **kwargs):
+        from pdf2zh import translator as tr
+
+        with (
+            mock.patch.object(
+                ConfigManager, "get_translator_by_name", return_value=None
+            ),
+            mock.patch.object(ConfigManager, "set_translator_by_name"),
+        ):
+            return getattr(tr, cls)(**kwargs)
+
+    def test_anthropic_messages_api(self):
+        t = self._make(
+            "AnthropicTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={"ANTHROPIC_API_KEY": "k"},
+        )
+        fake = mock.Mock()
+        fake.proxies = {}
+        fake.post.return_value = _FakeResponse(
+            payload={
+                "content": [
+                    {"type": "text", "text": "你好"},
+                    {"type": "tool_use", "id": "x"},
+                ]
+            }
+        )
+        t._session_local.session = fake
+
+        self.assertEqual(t.do_translate("Hello"), "你好")
+        kwargs = fake.post.call_args.kwargs
+        self.assertEqual(kwargs["headers"]["x-api-key"], "k")
+        self.assertEqual(kwargs["headers"]["anthropic-version"], "2023-06-01")
+        self.assertIn("Hello", kwargs["json"]["messages"][0]["content"])
+        self.assertGreater(kwargs["json"]["max_tokens"], 0)
+
+    def test_moonshot_and_mistral_use_their_own_endpoints(self):
+        moonshot = self._make(
+            "MoonshotTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={"MOONSHOT_API_KEY": "k"},
+        )
+        self.assertEqual(
+            str(moonshot.client.base_url).rstrip("/"), "https://api.moonshot.cn/v1"
+        )
+        self.assertEqual(moonshot.model, "kimi-k2-0905-preview")
+
+        mistral = self._make(
+            "MistralTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={"MISTRAL_API_KEY": "k"},
+        )
+        self.assertEqual(
+            str(mistral.client.base_url).rstrip("/"), "https://api.mistral.ai/v1"
+        )
+
+    def test_libretranslate_uses_primary_language_subtags(self):
+        t = self._make(
+            "LibreTranslateTranslator",
+            lang_in="en-US",
+            lang_out="zh-CN",
+            model=None,
+            envs={"LIBRETRANSLATE_URL": "http://lt.test"},
+        )
+        fake = mock.Mock()
+        fake.proxies = {}
+        fake.post.return_value = _FakeResponse(payload={"translatedText": "你好"})
+        t._session_local.session = fake
+
+        self.assertEqual(t.do_translate("Hello"), "你好")
+        args, kwargs = fake.post.call_args
+        self.assertEqual(args[0], "http://lt.test/translate")
+        self.assertEqual(kwargs["json"]["source"], "en")
+        self.assertEqual(kwargs["json"]["target"], "zh")
+
+    def test_baidu_uses_qianfan_v2(self):
+        t = self._make(
+            "BaiduTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={"BAIDU_API_KEY": "k"},
+        )
+        self.assertEqual(
+            str(t.client.base_url).rstrip("/"), "https://qianfan.baidubce.com/v2"
+        )
+        self.assertEqual(t.model, "ernie-4.5-turbo-128k")
+
+    def test_volcano_requires_a_model(self):
+        with self.assertRaises(ValueError):
+            self._make(
+                "VolcanoTranslator",
+                lang_in="en",
+                lang_out="zh",
+                model=None,
+                envs={"ARK_API_KEY": "k"},
+            )
+        t = self._make(
+            "VolcanoTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model="ep-123",
+            envs={"ARK_API_KEY": "k"},
+        )
+        self.assertEqual(
+            str(t.client.base_url).rstrip("/"),
+            "https://ark.cn-beijing.volces.com/api/v3",
+        )
+
+    def test_cohere_requires_a_model(self):
+        with self.assertRaises(ValueError):
+            self._make(
+                "CohereTranslator",
+                lang_in="en",
+                lang_out="zh",
+                model=None,
+                envs={"COHERE_API_KEY": "k"},
+            )
+        t = self._make(
+            "CohereTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model="command-x",
+            envs={"COHERE_API_KEY": "k"},
+        )
+        self.assertEqual(
+            str(t.client.base_url).rstrip("/"),
+            "https://api.cohere.ai/compatibility/v1",
+        )
+
+    def test_youdao_signing_and_response(self):
+        from pdf2zh.translator import YoudaoTranslator
+
+        self.assertEqual(YoudaoTranslator._truncate("short"), "short")
+        long_text = "0123456789" + "x" * 5 + "abcdefghij"
+        self.assertEqual(
+            YoudaoTranslator._truncate(long_text),
+            "0123456789" + str(len(long_text)) + "abcdefghij",
+        )
+
+        t = self._make(
+            "YoudaoTranslator",
+            lang_in="en",
+            lang_out="zh-CN",
+            model=None,
+            envs={"YOUDAO_APP_KEY": "app", "YOUDAO_APP_SECRET": "sec"},
+        )
+        self.assertEqual(t.lang_out, "zh-CHS", "有道要求 zh-CHS")
+        fake = mock.Mock()
+        fake.proxies = {}
+        fake.post.return_value = _FakeResponse(
+            payload={"errorCode": "0", "translation": ["你好"]}
+        )
+        t._session_local.session = fake
+
+        self.assertEqual(t.do_translate("Hello"), "你好")
+        _, kwargs = fake.post.call_args
+        payload = kwargs["data"]
+        self.assertEqual(payload["signType"], "v3")
+        self.assertEqual(payload["appKey"], "app")
+        self.assertEqual(
+            payload["sign"],
+            YoudaoTranslator._sign(
+                "app", "Hello", payload["salt"], payload["curtime"], "sec"
+            ),
+        )
+
+    def test_youdao_error_code_raises(self):
+        t = self._make(
+            "YoudaoTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={"YOUDAO_APP_KEY": "app", "YOUDAO_APP_SECRET": "sec"},
+        )
+        fake = mock.Mock()
+        fake.proxies = {}
+        fake.post.return_value = _FakeResponse(
+            payload={"errorCode": "108", "msg": "bad key"}
+        )
+        t._session_local.session = fake
+
+        with self.assertRaises(ValueError):
+            t.do_translate("Hello")
+
+
+class _RecordingTranslator(BaseTranslator):
+    """记录输入的最小翻译器：max_input_chars 由测试设置。"""
+
+    name = "recording"
+
+    def __init__(self, max_chars: int = 0, ignore_cache: bool = True):
+        self.max_input_chars = max_chars
+        super().__init__("en", "zh", None, ignore_cache)
+        self.inputs: list[str] = []
+
+    def do_translate(self, text):
+        self.inputs.append(text)
+        return text.upper()
+
+
+class _FailingTranslator(BaseTranslator):
+    name = "failing"
+
+    def __init__(self):
+        super().__init__("en", "zh", None, True)
+
+    def do_translate(self, text):
+        raise RuntimeError("boom")
+
+
+class TestTransportAndMetrics(unittest.TestCase):
+    """统一重试分类、输入上限切分、引擎指标。"""
+
+    def test_long_input_is_split_not_truncated(self):
+        t = _RecordingTranslator(max_chars=10)
+        text = "abcdefghij klmnopqrst uvwxyz"
+        out = t.translate(text)
+        self.assertTrue(all(len(s) <= 10 for s in t.inputs), t.inputs)
+        self.assertEqual(len(t.inputs), 3, t.inputs)
+        # 所有内容都在（大写后按空格拼接），没有截断
+        self.assertEqual(out, "ABCDEFGHIJ KLMNOPQRST UVWXYZ")
+
+    def test_short_input_goes_through_untouched(self):
+        t = _RecordingTranslator(max_chars=100)
+        self.assertEqual(t.translate("hello"), "HELLO")
+        self.assertEqual(t.inputs, ["hello"])
+
+    def test_transient_error_classification(self):
+        from pdf2zh.translator import TranslationRateLimitError, _is_transient_error
+
+        self.assertTrue(_is_transient_error(requests.Timeout()))
+        self.assertTrue(_is_transient_error(requests.ConnectionError()))
+        self.assertTrue(
+            _is_transient_error(requests.HTTPError(response=_FakeResponse(status=429)))
+        )
+        self.assertTrue(
+            _is_transient_error(requests.HTTPError(response=_FakeResponse(status=503)))
+        )
+        self.assertFalse(
+            _is_transient_error(requests.HTTPError(response=_FakeResponse(status=400)))
+        )
+        self.assertFalse(_is_transient_error(TranslationRateLimitError("blocked")))
+        self.assertFalse(_is_transient_error(ValueError("bad")))
+
+    def test_retry_after_header_is_honored(self):
+        from pdf2zh.translator import _retry_after_seconds
+
+        err = requests.HTTPError(response=_FakeResponse(headers={"Retry-After": "7"}))
+        self.assertEqual(_retry_after_seconds(err), 7.0)
+        self.assertIsNone(_retry_after_seconds(requests.Timeout()))
+        bad = requests.HTTPError(response=_FakeResponse(headers={"Retry-After": "x"}))
+        self.assertIsNone(_retry_after_seconds(bad))
+
+    def test_provider_retry_retries_transient_only(self):
+        from pdf2zh.translator import _provider_retry
+
+        calls = []
+
+        @_provider_retry(attempts=3)
+        def flaky():
+            calls.append(1)
+            if len(calls) < 3:
+                raise requests.ConnectionError("reset")
+            return "ok"
+
+        with _frozen_backoff(flaky):
+            self.assertEqual(flaky(), "ok")
+        self.assertEqual(len(calls), 3)
+
+        permanent_calls = []
+
+        @_provider_retry(attempts=3)
+        def permanent():
+            permanent_calls.append(1)
+            raise ValueError("bad")
+
+        with self.assertRaises(ValueError):
+            permanent()
+        self.assertEqual(len(permanent_calls), 1, "非瞬时错误不得重试")
+
+    def test_engine_metrics_record_requests_and_errors(self):
+        from pdf2zh.translator import engine_metrics_snapshot
+
+        _RecordingTranslator(max_chars=0).translate("hello")
+        ok = engine_metrics_snapshot()["recording"]
+        self.assertEqual(ok["requests"], 1)
+        self.assertEqual(ok["ok"], 1)
+        self.assertGreaterEqual(ok["avg_latency_s"], 0.0)
+
+        with self.assertRaises(RuntimeError):
+            _FailingTranslator().translate("hello")
+        bad = engine_metrics_snapshot()["failing"]
+        self.assertEqual(bad["errors"], 1)
+        self.assertIn("boom", bad["last_error"])
+
+
+class TestNativeBatch(unittest.TestCase):
+    """原生批量接口：默认逐条，DeepL/Azure 一次请求多段。"""
+
+    def _make(self, cls, **kwargs):
+        from pdf2zh import translator as tr
+
+        with (
+            mock.patch.object(
+                ConfigManager, "get_translator_by_name", return_value=None
+            ),
+            mock.patch.object(ConfigManager, "set_translator_by_name"),
+        ):
+            return getattr(tr, cls)(**kwargs)
+
+    def test_default_translate_batch_loops_translate(self):
+        t = _RecordingTranslator(max_chars=0)
+        self.assertEqual(t.translate_batch(["a", "b"]), ["A", "B"])
+        self.assertEqual(t.inputs, ["a", "b"])
+
+    def test_deepl_uses_one_native_request(self):
+        from types import SimpleNamespace
+
+        t = self._make(
+            "DeepLTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={"DEEPL_AUTH_KEY": "k"},
+        )
+        t.client = mock.Mock()
+        t.client.translate_text.return_value = [
+            SimpleNamespace(text="一"),
+            SimpleNamespace(text="二"),
+        ]
+
+        self.assertEqual(t.translate_batch(["a", "b"]), ["一", "二"])
+        self.assertEqual(t.client.translate_text.call_count, 1)
+        args, kwargs = t.client.translate_text.call_args
+        self.assertEqual(args[0], ["a", "b"])
+        self.assertEqual(kwargs["target_lang"], "zh-Hans")
+
+    def test_azure_uses_one_native_request(self):
+        from types import SimpleNamespace
+
+        t = self._make(
+            "AzureTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={"AZURE_API_KEY": "k"},
+        )
+        t.client = mock.Mock()
+        t.client.translate.return_value = [
+            SimpleNamespace(translations=[SimpleNamespace(text="一")]),
+            SimpleNamespace(translations=[SimpleNamespace(text="二")]),
+        ]
+
+        self.assertEqual(t.translate_batch(["a", "b"]), ["一", "二"])
+        self.assertEqual(t.client.translate.call_count, 1)
+        args, kwargs = t.client.translate.call_args
+        self.assertEqual(kwargs["body"], ["a", "b"])
 
 
 if __name__ == "__main__":

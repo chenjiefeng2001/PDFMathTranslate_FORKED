@@ -408,7 +408,11 @@ class RuntimeFacade:
         return self
 
     def translate(self) -> "RuntimeFacade":
-        """Translate all nodes (uses placeholder by default)."""
+        """Translate all nodes.
+
+        ``config["llm_provider"]``（可选）由服务层注入真实服务商；缺省仍是
+        测试用的 ``MockLLMProvider``，生产入口必须显式注入。
+        """
         from pdf2zh.v3.translator import TranslationSession, Translator
 
         self.memory = DocumentMemory()
@@ -416,6 +420,7 @@ class RuntimeFacade:
             graph=self.graph,
             memory=self.memory,
             planner=self._planner,
+            provider=self.config.get("llm_provider"),
         )
         self.translator = Translator(session)
         self.translator.translate_all()
@@ -558,7 +563,11 @@ class RuntimeFacade:
                                 from pdf2zh.v3.planner import TranslationPlan
 
                                 plan = TranslationPlan(node_ids=re_tn_ids)
-                                tr.execute(self.graph, plan)
+                                # 没有真实翻译函数时宁可跳过修复，也不要用
+                                # MockLLMProvider 的占位文本覆盖已译内容。
+                                repair_fn = self.config.get("translate_fn")
+                                if repair_fn is not None:
+                                    tr.execute(self.graph, plan, translate_fn=repair_fn)
 
                         if self.feature_flags.use_v4_layout:
                             self.layout()

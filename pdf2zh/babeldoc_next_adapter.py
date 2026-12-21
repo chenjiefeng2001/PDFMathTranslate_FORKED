@@ -101,6 +101,322 @@ def _ensure_next_kernel() -> str:
         )
 
 
+#: JSON endpoints that stayed reachable while ``/m`` served the CAPTCHA page.
+_NEXT_GOOGLE_JSON_ENDPOINTS = (
+    ("https://translate.google.com/translate_a/single", "gtx", True),
+    ("https://clients5.google.com/translate_a/t", "dict-chrome-ex", False),
+    ("https://translate.googleapis.com/translate_a/single", "gtx", True),
+)
+
+_NEXT_GOOGLE_PATCHED = False
+_NEXT_GOOGLE_PATCH_LOCK = threading.Lock()
+
+
+def _install_next_google_endpoint_fallback() -> None:
+    """Patch the vendored next-kernel Google translator with endpoint fallback.
+
+    The vendored ``GoogleTranslator`` only scrapes
+    ``https://translate.google.com/m`` and retries that single URL five times.
+    Live measurement (2026-10): ``/m`` answered HTTP 429 + ``/sorry/index`` for
+    the local proxy exit while
+    ``https://translate.google.com/translate_a/single?client=gtx&dt=t`` returned
+    200 through the same proxy. Every Google job therefore died with
+    ``RetryError[...HTTPError]``, and the tenacity wrapper hid the underlying
+    429 from the engine-cooldown heuristic.
+
+    Replacing ``do_translate`` in place fixes both problems idempotently, and
+    works for the bundled kernel as well as a pip-installed ``pdf2zh_next``.
+    """
+    global _NEXT_GOOGLE_PATCHED
+    with _NEXT_GOOGLE_PATCH_LOCK:
+        if _NEXT_GOOGLE_PATCHED:
+            return
+        try:
+            _ensure_next_kernel()
+            module = importlib.import_module(
+                "pdf2zh_next.translator.translator_impl.google"
+            )
+        except Exception:  # noqa: BLE001 -- kernel not importable here
+            logger.debug("pdf2zh_next google translator unavailable", exc_info=True)
+            return
+        translator_cls = module.GoogleTranslator
+        if getattr(translator_cls, "_pdf2zh_endpoint_fallback", False):
+            _NEXT_GOOGLE_PATCHED = True
+            return
+
+        import html
+        import re
+
+        import requests
+        from tenacity import (
+            before_sleep_log,
+            retry,
+            retry_if_exception_type,
+            stop_after_attempt,
+            wait_exponential,
+        )
+
+        remove_control_characters = module.remove_control_characters
+        scraper_pattern = re.compile(r'(?s)class="(?:t0|result-container)">(.*?)<')
+        rate_limit_status = frozenset({429, 503})
+        request_timeout = (5, 20)
+        json_headers = {
+            "User-Agent": (
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "application/json,text/plain,*/*",
+            "Referer": "https://translate.google.com/",
+        }
+
+        def parse_json_result(payload: Any) -> str:
+            """Normalise clients5 and gtx ``translate_a`` shapes into text."""
+
+            def segments(node: Any) -> str:
+                if not isinstance(node, list):
+                    return ""
+                if node and isinstance(node[0], str):
+                    return node[0]
+                return "".join(
+                    seg[0]
+                    for seg in node
+                    if isinstance(seg, list) and seg and isinstance(seg[0], str)
+                )
+
+            if isinstance(payload, str):
+                return payload
+            if isinstance(payload, list) and payload:
+                first = payload[0]
+                if isinstance(first, str):
+                    return first
+                if isinstance(first, list):
+                    if first and isinstance(first[0], list):
+                        return segments(first)
+                    return segments(payload)
+            return ""
+
+        # The upstream ``do_translate`` was decorated with tenacity (5 attempts,
+        # any exception). Replacing it without an equivalent retry turned a
+        # single transient proxy/TLS timeout across the endpoint sweep into an
+        # immediate task failure (BabelDOC's health check runs before layout).
+        # Retry only transport errors here: HTTP 429/CAPTCHA stays fail-fast and
+        # surfaces the actionable "rate-limited" message to the cooldown gate.
+        @retry(
+            retry=retry_if_exception_type(
+                (requests.exceptions.Timeout, requests.exceptions.ConnectionError)
+            ),
+            stop=stop_after_attempt(3),
+            wait=wait_exponential(multiplier=1, min=1, max=4),
+            reraise=True,
+            before_sleep=before_sleep_log(logger, logging.WARNING),
+        )
+        def do_translate(self, text, rate_limit_params: dict = None):
+            text = str(text)[:5000]
+            failures: List[str] = []
+            blocked = False
+            last_error: Optional[Exception] = None
+
+            # 端点健康与 legacy 路径共用同一张熔断表（pdf2zh.translator）：
+            # /m 被 429 封死时，后续段落不该再为它白付一次请求。
+            from pdf2zh.translator import (
+                _endpoint_available,
+                _record_endpoint_failure,
+                _record_endpoint_success,
+            )
+
+            def _key(kind: str, url: str) -> str:
+                return f"next-google:{kind}:{url}"
+
+            endpoints = [("scraper", self.endpoint)] + [
+                ("json", u) for u, _c, _d in _NEXT_GOOGLE_JSON_ENDPOINTS
+            ]
+
+            def _should_try(kind: str, url: str) -> bool:
+                if _endpoint_available(_key(kind, url)):
+                    return True
+                # 全部冷却时退回旧行为（逐个尝试），保持错误语义与重试次数。
+                return not any(_endpoint_available(_key(k, u)) for k, u in endpoints)
+
+            if _should_try("scraper", self.endpoint):
+                try:
+                    response = self.session.get(
+                        self.endpoint,
+                        params={"tl": self.lang_out, "sl": self.lang_in, "q": text},
+                        headers=self.headers,
+                        timeout=request_timeout,
+                    )
+                    if response.status_code == 400:
+                        return "IRREPARABLE TRANSLATION ERROR"
+                    response.raise_for_status()
+                    matches = scraper_pattern.findall(response.text)
+                    if matches:
+                        result = remove_control_characters(html.unescape(matches[0]))
+                        if result:
+                            _record_endpoint_success(_key("scraper", self.endpoint))
+                            return result
+                    blocked = True
+                    _record_endpoint_failure(_key("scraper", self.endpoint))
+                    failures.append(
+                        "scraper: unparseable response (likely CAPTCHA page)"
+                    )
+                except requests.RequestException as exc:
+                    last_error = exc
+                    status = getattr(
+                        getattr(exc, "response", None), "status_code", None
+                    )
+                    blocked = blocked or status in rate_limit_status
+                    _record_endpoint_failure(_key("scraper", self.endpoint))
+                    failures.append(
+                        f"scraper: HTTP {status}"
+                        if status
+                        else f"scraper: {type(exc).__name__}: {exc}"
+                    )
+                    logger.debug("next google scraper endpoint failed: %s", exc)
+                except (
+                    Exception
+                ) as exc:  # noqa: BLE001 -- parsing must not kill fallback
+                    blocked = True
+                    _record_endpoint_failure(_key("scraper", self.endpoint))
+                    failures.append(f"scraper: {type(exc).__name__}: {exc}")
+            else:
+                failures.append("scraper: skipped (endpoint cooling down)")
+
+            for url, client, needs_dt in _NEXT_GOOGLE_JSON_ENDPOINTS:
+                if not _should_try("json", url):
+                    failures.append(f"{url}: skipped (endpoint cooling down)")
+                    continue
+                params = {
+                    "client": client,
+                    "sl": self.lang_in,
+                    "tl": self.lang_out,
+                    "q": text,
+                }
+                if needs_dt:
+                    params["dt"] = "t"
+                try:
+                    response = self.session.get(
+                        url,
+                        params=params,
+                        headers=json_headers,
+                        timeout=request_timeout,
+                    )
+                    status = response.status_code
+                    if status in rate_limit_status:
+                        blocked = True
+                        _record_endpoint_failure(_key("json", url))
+                        failures.append(f"{url}: HTTP {status}")
+                        continue
+                    response.raise_for_status()
+                    result = parse_json_result(response.json())
+                except ValueError as exc:
+                    # requests' JSONDecodeError subclasses RequestException
+                    # too; catch it first so an HTML/CAPTCHA body counts as
+                    # blocking instead of a transport failure.
+                    blocked = True
+                    _record_endpoint_failure(_key("json", url))
+                    failures.append(f"{url}: unparseable JSON ({type(exc).__name__})")
+                    continue
+                except requests.RequestException as exc:
+                    last_error = exc
+                    status = getattr(
+                        getattr(exc, "response", None), "status_code", None
+                    )
+                    blocked = blocked or status in rate_limit_status
+                    _record_endpoint_failure(_key("json", url))
+                    failures.append(
+                        f"{url}: HTTP {status}"
+                        if status
+                        else f"{url}: {type(exc).__name__}: {exc}"
+                    )
+                    logger.debug("next google JSON endpoint failed: %s", exc)
+                    continue
+                if result:
+                    _record_endpoint_success(_key("json", url))
+                    return remove_control_characters(html.unescape(result))
+                blocked = True
+                _record_endpoint_failure(_key("json", url))
+                failures.append(f"{url}: empty JSON result")
+
+            detail = "; ".join(failures)
+            if blocked:
+                raise requests.HTTPError(
+                    "Google Translate is rate-limited (HTTP 429 / CAPTCHA "
+                    f"blocked) on all anonymous endpoints: {detail}"
+                )
+            if last_error is not None:
+                raise last_error
+            raise requests.HTTPError(
+                f"Google Translate failed on all anonymous endpoints: {detail}"
+            )
+
+        translator_cls.do_translate = do_translate
+        translator_cls._pdf2zh_endpoint_fallback = True
+        _NEXT_GOOGLE_PATCHED = True
+        logger.info("patched pdf2zh_next GoogleTranslator with JSON endpoint fallback")
+
+
+_NEXT_THROTTLE_PATCHED = False
+_NEXT_THROTTLE_PATCH_LOCK = threading.Lock()
+
+
+def _install_next_request_throttle() -> None:
+    """Apply the GUI RPM / interval setting to next-kernel translators too.
+
+    ``pdf2zh_next`` builds only a ``QPSRateLimiter`` from ``threads`` (default
+    4 QPS = 240 RPM). That ignores the user's RPM setting and is far above what
+    the anonymous Google/Bing endpoints tolerate, so long jobs eventually trip
+    429s again. Wrap each translator's limiter with the legacy process-wide
+    throttle (ConfigManager > env > engine default) that runs before the QPS
+    reservation; anonymous web engines keep the same 60 RPM safety floor.
+    """
+    global _NEXT_THROTTLE_PATCHED
+    with _NEXT_THROTTLE_PATCH_LOCK:
+        if _NEXT_THROTTLE_PATCHED:
+            return
+        try:
+            _ensure_next_kernel()
+            from pdf2zh_next.translator.base_translator import BaseTranslator
+        except Exception:  # noqa: BLE001 -- kernel not importable here
+            logger.debug("pdf2zh_next BaseTranslator unavailable", exc_info=True)
+            return
+
+        from pdf2zh.translator import _throttle
+
+        original_init = BaseTranslator.__init__
+
+        def __init__(self, settings, rate_limiter):
+            original_init(self, settings, rate_limiter)
+            limiter = getattr(self, "rate_limiter", None)
+            if limiter is None or getattr(limiter, "_pdf2zh_throttle", False):
+                return
+            original_wait = limiter.wait
+            default_rpm = float(getattr(self, "default_rpm", 0.0) or 0.0)
+
+            def wait(rate_limit_params=None):
+                _throttle(default_rpm, getattr(self, "name", ""))
+                return original_wait(rate_limit_params)
+
+            limiter.wait = wait
+            limiter._pdf2zh_throttle = True
+
+        BaseTranslator.__init__ = __init__
+
+        try:
+            from pdf2zh_next.translator.translator_impl.bing import BingTranslator
+            from pdf2zh_next.translator.translator_impl.google import (
+                GoogleTranslator,
+            )
+
+            for cls in (GoogleTranslator, BingTranslator):
+                if not hasattr(cls, "default_rpm"):
+                    cls.default_rpm = 60.0
+        except Exception:  # noqa: BLE001 -- optional safety floor
+            logger.debug("next kernel anonymous translators missing", exc_info=True)
+
+        _NEXT_THROTTLE_PATCHED = True
+        logger.info("patched pdf2zh_next translators with global RPM throttle")
+
+
 def _env_get(
     envs: Optional[Dict[str, Any]],
     *names: str,
@@ -258,8 +574,14 @@ def _build_engine_settings(service: str, envs: Optional[Dict[str, Any]]) -> Any:
         )
     if name == "tencent":
         return TencentSettings(
-            tencentcloud_secret_id=_env_get(envs, "TENCENT_SECRET_ID"),
-            tencentcloud_secret_key=_env_get(envs, "TENCENT_SECRET_KEY"),
+            # 与 legacy/GUI 的凭据名对齐：只读 TENCENT_SECRET_ID 会让用户在
+            # 界面里填好的 TENCENTCLOUD_* 凭据在 BabelDOC 路径静默丢失。
+            tencentcloud_secret_id=_env_get(
+                envs, "TENCENT_SECRET_ID", "TENCENTCLOUD_SECRET_ID"
+            ),
+            tencentcloud_secret_key=_env_get(
+                envs, "TENCENT_SECRET_KEY", "TENCENTCLOUD_SECRET_KEY"
+            ),
         )
     if name == "dify":
         return DifySettings(
@@ -268,8 +590,11 @@ def _build_engine_settings(service: str, envs: Optional[Dict[str, Any]]) -> Any:
         )
     if name == "anythingllm":
         return AnythingLLMSettings(
-            anythingllm_url=_env_get(envs, "ANYTHINGLLM_API_URL"),
-            anythingllm_apikey=_env_get(envs, "ANYTHINGLLM_API_KEY"),
+            # legacy 的键名是 AnythingLLM_URL / AnythingLLM_APIKEY。
+            anythingllm_url=_env_get(envs, "ANYTHINGLLM_API_URL", "AnythingLLM_URL"),
+            anythingllm_apikey=_env_get(
+                envs, "ANYTHINGLLM_API_KEY", "AnythingLLM_APIKEY"
+            ),
         )
 
     if name == "grok":
@@ -337,6 +662,35 @@ def _build_engine_settings(service: str, envs: Optional[Dict[str, Any]]) -> Any:
                 "OPENAI_COMPATIBLE_MODEL",
             )
             or "gpt-4o-mini",
+        )
+
+    # 新接入的 OpenAI 兼容服务：next 内核统一用 OpenAICompatibleSettings 承载，
+    # 凭据/模型名与 legacy 保持一致（否则 BabelDOC 模式会静默回落 legacy）。
+    _compatible = {
+        "baidu": ("https://qianfan.baidubce.com/v2", "BAIDU_API_KEY", "BAIDU_MODEL"),
+        "volcano": (
+            "https://ark.cn-beijing.volces.com/api/v3",
+            "ARK_API_KEY",
+            "ARK_MODEL",
+        ),
+        "cohere": (
+            "https://api.cohere.ai/compatibility/v1",
+            "COHERE_API_KEY",
+            "COHERE_MODEL",
+        ),
+    }
+    if name in _compatible:
+        base_url, key_env, model_env = _compatible[name]
+        resolved_model = model or _env_get(envs, model_env)
+        if not resolved_model:
+            raise BabeldocNextUnavailableError(
+                f"Engine {name!r} requires a model ({model_env}) for the "
+                "pdf2zh_next kernel; falling back to the legacy pipeline"
+            )
+        return OpenAICompatibleSettings(
+            openai_compatible_api_key=_env_get(envs, key_env),
+            openai_compatible_base_url=base_url,
+            openai_compatible_model=resolved_model,
         )
 
     raise BabeldocNextUnavailableError(
@@ -472,6 +826,11 @@ def run_babeldoc_next_translation(
         raise BabeldocNextUnavailableError(
             "pdf2zh_next kernel / BabelDOC engine not available: " f"{exc}"
         ) from exc
+
+    # Engine health checks and translate calls go through the kernel's own
+    # GoogleTranslator; patch it before the config is built (idempotent).
+    _install_next_google_endpoint_fallback()
+    _install_next_request_throttle()
 
     try:
         from pdf2zh.babeldoc_adapter import (

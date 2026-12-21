@@ -2,10 +2,13 @@ import logging
 import os
 import json
 import hashlib
+import atexit
+import threading
 import time
 import copy
+from collections import OrderedDict
 
-from peewee import Model, SqliteDatabase, AutoField, CharField, TextField, SQL
+from peewee import Model, SqliteDatabase, AutoField, CharField, TextField, SQL, fn
 from typing import Optional
 
 # we don't init the database here
@@ -50,7 +53,94 @@ class _FileCache(Model):
         database = db
 
 
+# === 缓存写合并 ===
+# 每段一次 INSERT + commit，在 4 个并行 worker 同库写时会产生锁竞争。
+# 攒批提交（默认 32 条或显式 flush）把提交次数降一个数量级；代价是崩溃时
+# 最多丢一批缓存（只是重译，不影响任何产物）。
+_WRITE_BATCH = 32
+_pending_lock = threading.Lock()
+_pending_writes: list[dict] = []
+
+
+def _enqueue_write(row: dict) -> None:
+    with _pending_lock:
+        _pending_writes.append(row)
+        full = len(_pending_writes) >= _WRITE_BATCH
+    if full:
+        flush_translation_cache()
+
+
+def flush_translation_cache() -> int:
+    """把待写缓存一次性写入（幂等；返回写入条数）。
+
+    维护接口（stats/prune/clear）与进程退出前都必须先调用它，
+    否则会看到“已经写过却查不到”的旧状态。单条失败与整批 busy 各重试一次。
+    """
+    with _pending_lock:
+        rows = _pending_writes[:]
+        _pending_writes.clear()
+    if not rows:
+        return 0
+    written_total = 0
+    last_err: Optional[Exception] = None
+    for _attempt in (1, 2):
+        failed: list[dict] = []
+        written_round = 0
+        try:
+            with db.atomic():
+                for row in rows:
+                    try:
+                        _TranslationCache.create(**row)
+                        written_round += 1
+                    except Exception as exc:  # noqa: BLE001 -- 单条冲突不拖垮整批
+                        last_err = exc
+                        failed.append(row)
+        except Exception as exc:  # noqa: BLE001 -- SQLite busy: 整批退避重试
+            last_err = exc
+            written_round = 0
+            failed = rows
+        written_total += written_round
+        if not failed:
+            _maybe_enforce_retention()
+            return written_total
+        rows = failed
+        time.sleep(0.2)
+    logger.warning("cache batch write failed (%d rows): %s", len(rows), last_err)
+    return written_total
+
+
+atexit.register(flush_translation_cache)
+
+
 class TranslationCache:
+    #: 进程内 LRU 上限。同一段文本在分块/分页/多文件之间高度重复：
+    #: 命中时省掉一次 SQLite 查询（实测大库 p50 0.47ms、p99 15ms）。
+    _MEMO_MAX = 4096
+    _memo: "OrderedDict[tuple, str]" = OrderedDict()
+    _memo_lock = threading.Lock()
+
+    @classmethod
+    def _memo_get(cls, key: tuple) -> Optional[str]:
+        with cls._memo_lock:
+            if key not in cls._memo:
+                return None
+            cls._memo.move_to_end(key)
+            return cls._memo[key]
+
+    @classmethod
+    def _memo_put(cls, key: tuple, value: str) -> None:
+        with cls._memo_lock:
+            cls._memo[key] = value
+            cls._memo.move_to_end(key)
+            while len(cls._memo) > cls._MEMO_MAX:
+                cls._memo.popitem(last=False)
+
+    @classmethod
+    def clear_memo(cls) -> None:
+        """清空进程内 LRU（缓存被裁剪/清空/测试隔离时调用）。"""
+        with cls._memo_lock:
+            cls._memo.clear()
+
     @staticmethod
     def _sort_dict_recursively(obj):
         if isinstance(obj, (set, frozenset)):
@@ -100,7 +190,12 @@ class TranslationCache:
         """查询缓存;SQLite busy(并行页 worker 写冲突)时退避重试一次。
 
         失败降级为未命中(代价=同段文本重复翻译),绝不向翻译主流程抛异常。
+        先查进程内 LRU，命中时完全不碰 SQLite。
         """
+        key = (self.translate_engine, self.translate_engine_params, original_text)
+        memo = self._memo_get(key)
+        if memo is not None:
+            return memo
         last_err: Optional[Exception] = None
         for _attempt in (1, 2):
             try:
@@ -109,7 +204,10 @@ class TranslationCache:
                     translate_engine_params=self.translate_engine_params,
                     original_text=original_text,
                 )
-                return result.translation if result else None
+                if result is not None:
+                    self._memo_put(key, result.translation)
+                    return result.translation
+                return None
             except Exception as e:
                 last_err = e
                 time.sleep(0.2)
@@ -117,26 +215,23 @@ class TranslationCache:
         return None
 
     def set(self, original_text: str, translation: str):
-        """写入缓存;SQLite busy 时退避重试一次,仍失败显式 warning。
+        """写入缓存：先进进程内 LRU 与待写队列，攒批提交（默认 32 条）。
 
-        此前异常被静默吞掉(仅 debug 日志):busy 冲突 -> 写入丢失 ->
-        同段文本重复走网络翻译。缓存丢失的代价远大于任何本地磁盘开销,
-        因此必须可观测。
+        失败由 :func:`flush_translation_cache` 统一重试一次并记 warning。
+        缓存丢失只会导致重译，绝不影响翻译产物。
         """
-        last_err: Optional[Exception] = None
-        for _attempt in (1, 2):
-            try:
-                _TranslationCache.create(
-                    translate_engine=self.translate_engine,
-                    translate_engine_params=self.translate_engine_params,
-                    original_text=original_text,
-                    translation=translation,
-                )
-                return
-            except Exception as e:
-                last_err = e
-                time.sleep(0.2)
-        logger.warning("Error setting cache after retry: %s", last_err)
+        self._memo_put(
+            (self.translate_engine, self.translate_engine_params, original_text),
+            translation,
+        )
+        _enqueue_write(
+            {
+                "translate_engine": self.translate_engine,
+                "translate_engine_params": self.translate_engine_params,
+                "original_text": original_text,
+                "translation": translation,
+            }
+        )
 
 
 # ========== 文件级 Hash 缓存操作 ==========
@@ -318,6 +413,8 @@ def init_test_db():
     test_db.bind([_TranslationCache, _FileCache], bind_refs=False, bind_backrefs=False)
     test_db.connect()
     test_db.create_tables([_TranslationCache, _FileCache], safe=True)
+    # 进程内 LRU 属于“上一个库”，换库后必须清空，否则读到已不存在库里的旧值。
+    TranslationCache.clear_memo()
     return test_db
 
 
@@ -333,6 +430,147 @@ def clean_test_db(test_db):
     shm_path = db_path + "-shm"
     if os.path.exists(shm_path):
         os.remove(shm_path)
+    # 还原全局绑定：peewee 的 bind 是改模型的 _meta.database，close 不会撤销。
+    # 不还原的话，后续任何缓存读写都会打到这个已关闭/已删除的测试库
+    # （表现为 peewee.OperationalError: no such table: _translationcache）。
+    db.bind([_TranslationCache, _FileCache], bind_refs=False, bind_backrefs=False)
+    TranslationCache.clear_memo()
 
 
 init_db()
+
+
+# ========== 缓存生命周期（统计 / 裁剪 / 清空） ==========
+# 背景：legacy 缓存没有任何淘汰机制，实测本机已长到 1.28 GB / 547,202 行。
+# 旧行只增不减，查询长尾（p99 15ms）随之变差；用户也没有任何入口查看或清理。
+
+#: 自动保留：每 N 次写入检查一次。用自增 id 估算行数（max(id)），
+#: 按 id 区间删除最旧行 —— O(1)，绝不在热路径上 COUNT(*)。
+_RETENTION_CHECK_EVERY = 256
+_retention_lock = threading.Lock()
+_retention_writes = 0
+
+
+def _max_cache_rows() -> int:
+    """``PDF2ZH_CACHE_MAX_ROWS``（默认 200000；0 = 不自动淘汰）。"""
+    raw = (os.environ.get("PDF2ZH_CACHE_MAX_ROWS") or "").strip()
+    if not raw:
+        return 200_000
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 200_000
+
+
+def _maybe_enforce_retention() -> int:
+    """有界缓存增长：返回本次删除的行数（未到检查点/未超限时为 0）。"""
+    global _retention_writes
+    with _retention_lock:
+        _retention_writes += 1
+        due = _retention_writes % max(1, _RETENTION_CHECK_EVERY) == 0
+    if not due:
+        return 0
+    max_rows = _max_cache_rows()
+    if max_rows <= 0:
+        return 0
+    try:
+        newest = _TranslationCache.select(fn.MAX(_TranslationCache.id)).scalar()
+        if not newest or newest <= max_rows:
+            return 0
+        removed = (
+            _TranslationCache.delete()
+            .where(_TranslationCache.id <= newest - max_rows)
+            .execute()
+        )
+        if removed:
+            logger.info(
+                "cache retention: removed %d old rows (keep=%d)", removed, max_rows
+            )
+        return removed
+    except Exception as exc:  # noqa: BLE001 -- 清理失败不该影响翻译
+        logger.debug("cache retention failed: %s", exc)
+        return 0
+
+
+def _cache_db_path() -> str:
+    try:
+        if db.database is not None:
+            return str(db.database)
+    except Exception:  # noqa: BLE001 -- 未初始化时回落到路径解析
+        pass
+    return os.path.join(_resolve_cache_db_path(), "cache.v1.db")
+
+
+def cache_stats() -> dict:
+    """缓存现状：行数、库大小、进程内 LRU 条目数（先落盘待写批次）。"""
+    flush_translation_cache()
+    path = _cache_db_path()
+    rows = None
+    try:
+        rows = _TranslationCache.select().count()
+    except Exception as exc:  # noqa: BLE001 -- 统计失败不该让设置页报错
+        logger.debug("cache stats failed: %s", exc)
+    size = os.path.getsize(path) if os.path.exists(path) else 0
+    return {
+        "db_path": path,
+        "rows": rows,
+        "size_bytes": size,
+        "size_mb": round(size / 1048576, 1),
+        "memo_entries": len(TranslationCache._memo),
+    }
+
+
+def prune_translation_cache(max_rows: int = 200_000, vacuum: bool = False) -> dict:
+    """只保留最新的 ``max_rows`` 行（按自增 id ≈ 插入顺序）。
+
+    ``vacuum=True`` 会执行 SQLite ``VACUUM`` 真正归还磁盘空间（大库耗时长，
+    默认关闭；仅裁剪也会复用空闲页，不再增长）。
+    """
+    flush_translation_cache()
+    before = cache_stats()
+    max_rows = max(0, int(max_rows))
+    deleted = 0
+    try:
+        total = _TranslationCache.select().count()
+        excess = total - max_rows
+        if excess > 0:
+            cutoff = (
+                _TranslationCache.select(_TranslationCache.id)
+                .order_by(_TranslationCache.id.desc())
+                .offset(max_rows)
+                .limit(1)
+                .scalar()
+            )
+            if cutoff is not None:
+                deleted = (
+                    _TranslationCache.delete()
+                    .where(_TranslationCache.id <= cutoff)
+                    .execute()
+                )
+        if vacuum:
+            db.execute_sql("VACUUM")
+    except Exception as exc:
+        logger.warning("cache prune failed: %s", exc)
+        raise
+    TranslationCache.clear_memo()
+    return {
+        "deleted": deleted,
+        "vacuum": bool(vacuum),
+        "before": before,
+        "after": cache_stats(),
+    }
+
+
+def clear_translation_cache() -> dict:
+    """清空翻译缓存（含文件级 hash 缓存记录；不删除已生成的 PDF）。"""
+    flush_translation_cache()
+    before = cache_stats()
+    deleted = 0
+    try:
+        deleted = _TranslationCache.delete().execute()
+        _FileCache.delete().execute()
+    except Exception as exc:
+        logger.warning("cache clear failed: %s", exc)
+        raise
+    TranslationCache.clear_memo()
+    return {"deleted": deleted, "before": before, "after": cache_stats()}

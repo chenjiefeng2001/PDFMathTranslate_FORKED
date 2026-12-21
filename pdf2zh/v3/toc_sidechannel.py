@@ -107,18 +107,38 @@ def translate_toc_entries(
     / 几何一律不送 translator，也不被改写。
     """
     out: list[dict] = []
+    # 收集可翻译标题，批量翻译减少 RTT；失败逐条回退。
+    to_translate: list[str] = []
+    split_results: list[tuple[str, str]] = []
     for raw in entries or []:
-        d = dict(raw)
-        title = d.get("title") or ""
+        title = (raw.get("title") if isinstance(raw, dict) else getattr(raw, "title", "")) or ""
         number, title_only = _entry_translation_split(title)
+        split_results.append((number, title_only))
+        if title_only and translate_fn is not None:
+            to_translate.append(title_only)
+
+    batched: list[str] = []
+    if to_translate and translate_fn is not None:
+        from pdf2zh.v3.paragraph_batch import batch_translate_texts
+
+        batched = batch_translate_texts(to_translate, translate_fn)
+
+    # 将批量结果按出现顺序回填
+    bi = 0
+    for raw, (number, title_only) in zip(entries or [], split_results):
+        d = dict(raw) if isinstance(raw, dict) else dict(raw)
         d["number"] = number.strip()
         d["title_only"] = title_only
         d["translated_title"] = ""
         if title_only and translate_fn is not None:
-            try:
-                d["translated_title"] = translate_fn(title_only) or title_only
-            except Exception:  # noqa: BLE001 -- 单条 TOC 翻译失败不影响其它
-                d["translated_title"] = title_only
+            if bi < len(batched):
+                d["translated_title"] = batched[bi] or title_only
+            else:
+                try:
+                    d["translated_title"] = translate_fn(title_only) or title_only
+                except Exception:  # noqa: BLE001
+                    d["translated_title"] = title_only
+            bi += 1
         d["translated"] = _compose(number, d["translated_title"])
         out.append(d)
     return out

@@ -26,6 +26,7 @@ import {
   type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
+import { isGatewayError } from "../api/client";
 import {
   glossaryDownloadUrl,
   getDoclayoutModelStatus,
@@ -48,9 +49,15 @@ import {
   updateEngineEnvs,
   getTranslationSettings,
   updateTranslationSettings,
+  testEngine,
+  getCacheStats,
+  pruneCache,
+  clearCache,
   type DoclayoutModelStatus,
   type GpuProviderStatus,
   type EngineEnvStatus,
+  type EngineTestResult,
+  type CacheStats,
 } from "../api/endpoints";
 import type { EngineInfo, GlossaryInfo } from "../api/types";
 import {
@@ -197,6 +204,8 @@ function EngineCredentialForm({
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [cleared, setCleared] = useState<string[]>([]);
   const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [testResult, setTestResult] = useState<EngineTestResult | null>(null);
 
   useEffect(() => {
     let cancelled = false;
@@ -255,6 +264,25 @@ function EngineCredentialForm({
     }
   }
 
+  async function runTest() {
+    setTesting(true);
+    setTestResult(null);
+    try {
+      setTestResult(await testEngine(engine.name));
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        engine: engine.name,
+        latency_ms: 0,
+        error: isGatewayError(err)
+          ? t("ui.backend_unreachable", { status: err.status })
+          : String(err),
+      });
+    } finally {
+      setTesting(false);
+    }
+  }
+
   const dirty =
     Object.entries(drafts).some(([, v]) => v.trim()) || cleared.length > 0;
 
@@ -292,9 +320,27 @@ function EngineCredentialForm({
           />
         </div>
       ))}
-      <Button type="primary" size="small" loading={saving} disabled={!dirty} onClick={() => void save()}>
-        {t("ui.settings_credentials_save")}
-      </Button>
+      <Space size={8}>
+        <Button type="primary" size="small" loading={saving} disabled={!dirty} onClick={() => void save()}>
+          {t("ui.settings_credentials_save")}
+        </Button>
+        {/* 真实探测：凭据是否可用，只有发一次请求才知道 */}
+        <Button size="small" loading={testing} onClick={() => void runTest()}>
+          {t("ui.settings_provider_test")}
+        </Button>
+      </Space>
+      {testResult && (
+        <Tag color={testResult.ok ? "green" : "red"} style={{ whiteSpace: "normal" }}>
+          {testResult.ok
+            ? t("ui.settings_provider_test_ok", {
+                ms: Math.round(testResult.latency_ms),
+                sample: testResult.sample ?? "",
+              })
+            : t("ui.settings_provider_test_fail", {
+                error: testResult.error ?? "unknown error",
+              })}
+        </Tag>
+      )}
     </Space>
   );
 }
@@ -881,34 +927,66 @@ function ConnectionSection() {
 }
 
 function TranslationSection({ active }: { active: boolean }) {
-  /* 请求间隔（翻译限速）。为什么值得在 GUI 上：请求次数就是 RPM，匿名翻译端点
-     按 IP 限流，被限流后整本书会静默变成原文 —— 而唯一的逃生口此前只有环境
-     变量，桌面用户根本找不到。写的是后端 ConfigManager 的运行时键，保存后新任务
-     立即生效，不需要重启进程。 */
+  /* 翻译限速：RPM 是主设置，秒/请求是从它推导出来的等价表达。为什么值得在
+     GUI 上：请求次数就是 RPM，匿名翻译端点按 IP 限流，被限流后整本书会翻译
+     失败 —— 而唯一的逃生口此前只有环境变量，桌面用户根本找不到。写的是后端
+     ConfigManager 的运行时键，保存后新任务立即生效，不需要重启进程。 */
   const { t } = useTranslation();
   const [value, setValue] = useState("");
+  const [rpmValue, setRpmValue] = useState("");
   const [maxSeconds, setMaxSeconds] = useState(60);
+  const [maxRpm, setMaxRpm] = useState(6000);
   const [effective, setEffective] = useState(0);
   const [configured, setConfigured] = useState(false);
+  const [configuredRpm, setConfiguredRpm] = useState(false);
   const [envActive, setEnvActive] = useState(false);
+  const [rpmEnvActive, setRpmEnvActive] = useState(false);
+  const [engineDefaultRpm, setEngineDefaultRpm] = useState(60);
+  const [fallbackEngines, setFallbackEngines] = useState<string[]>([]);
+  const [engines, setEngines] = useState<EngineInfo[]>([]);
+  const [fallbackEnv, setFallbackEnv] = useState("");
   const [busy, setBusy] = useState(false);
+
+  function apply(data: Awaited<ReturnType<typeof getTranslationSettings>>) {
+    setMaxSeconds(Number(data.max_request_interval) || 60);
+    setMaxRpm(Number(data.max_requests_per_minute_limit) || 6000);
+    setEffective(Number(data.min_request_interval) || 0);
+    setConfigured(Boolean(data.configured));
+    setConfiguredRpm(Boolean(data.configured_rpm));
+    setEnvActive(Boolean(data.sources?.env));
+    setRpmEnvActive(Boolean(data.sources?.rpm_env));
+    setFallbackEnv(data.fallback_engines_env ?? "");
+    setFallbackEngines(
+      (data.fallback_engines ?? "")
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean),
+    );
+    setEngineDefaultRpm(
+      Math.max(0, ...Object.values(data.engine_default_rpm ?? { google: 60 })),
+    );
+    setValue(
+      data.configured && Number(data.min_request_interval) > 0
+        ? String(data.min_request_interval)
+        : "",
+    );
+    setRpmValue(
+      data.configured_rpm ? String(Number(data.max_requests_per_minute) || 0) : "",
+    );
+  }
 
   useEffect(() => {
     if (!active) return;
     let alive = true;
     void (async () => {
       try {
-        const data = await getTranslationSettings();
+        const [data, engineList] = await Promise.all([
+          getTranslationSettings(),
+          getEngines(),
+        ]);
         if (!alive) return;
-        setMaxSeconds(Number(data.max_request_interval) || 60);
-        setEffective(Number(data.min_request_interval) || 0);
-        setConfigured(Boolean(data.configured));
-        setEnvActive(Boolean(data.sources?.env));
-        setValue(
-          data.configured && Number(data.min_request_interval) > 0
-            ? String(data.min_request_interval)
-            : "",
-        );
+        apply(data);
+        setEngines(engineList);
       } catch {
         /* 服务未就绪：保持空态，保存时由后端报错 */
       }
@@ -922,10 +1000,15 @@ function TranslationSection({ active }: { active: boolean }) {
     setBusy(true);
     try {
       const text = value.trim();
+      const rpmText = rpmValue.trim();
       // 先本地挡一道：后端也会校验，但往返一次只为拿到 400 不划算。
       // 提示要点名具体原因（格式 / 越界），而不是通用的"错误"。
       if (text && !/^\d+(\.\d+)?$/.test(text)) {
         void message.error(t("ui.settings_translation_bad_format"));
+        return;
+      }
+      if (rpmText && !/^\d+$/.test(rpmText)) {
+        void message.error(t("ui.settings_translation_rpm_bad_format"));
         return;
       }
       const seconds = text ? Number(text) : 0;
@@ -933,17 +1016,31 @@ function TranslationSection({ active }: { active: boolean }) {
         void message.error(t("ui.settings_translation_out_of_range", { max: maxSeconds }));
         return;
       }
-      await updateTranslationSettings(text ? seconds : null);
+      const rpm = rpmText ? Number(rpmText) : 0;
+      if (rpm > maxRpm) {
+        void message.error(t("ui.settings_translation_rpm_out_of_range", { max: maxRpm }));
+        return;
+      }
+      await updateTranslationSettings(
+        text ? seconds : null,
+        rpmText ? rpm : "",
+        fallbackEngines.join(","),
+      );
       void message.success(t("ui.settings_translation_saved"));
-      const data = await getTranslationSettings();
-      setEffective(Number(data.min_request_interval) || 0);
-      setConfigured(Boolean(data.configured));
+      apply(await getTranslationSettings());
     } catch (err) {
-      void message.error(String(err));
+      // 502/503/504 是网关（开发代理或系统代理）够不到后端，不是设置被拒
+      void message.error(
+        isGatewayError(err)
+          ? t("ui.backend_unreachable", { status: err.status })
+          : String(err),
+      );
     } finally {
       setBusy(false);
     }
   }
+
+  const effectiveRpm = effective > 0 ? Math.round(60 / effective) : 0;
 
   return (
     <Space direction="vertical" size={8} style={{ width: "100%" }}>
@@ -952,15 +1049,63 @@ function TranslationSection({ active }: { active: boolean }) {
       </Typography.Paragraph>
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         {effective > 0
-          ? t("ui.settings_translation_current", { value: effective })
-          : t("ui.settings_translation_none")}
+          ? t("ui.settings_translation_current", {
+              value: effective,
+              rpm: effectiveRpm,
+            })
+          : configured || configuredRpm
+            ? t("ui.settings_translation_zero")
+            : t("ui.settings_translation_none")}
       </Typography.Text>
+      {/* 未配置用户限速时，Google/Bing 仍有引擎默认值 —— 不能说成"不限速" */}
+      {!configured && !configuredRpm && engineDefaultRpm > 0 && (
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          {t("ui.settings_translation_default_rpm", { value: engineDefaultRpm })}
+        </Typography.Text>
+      )}
       {/* 没配用户设置却有环境变量时，光说"不限速"是假的 —— 实际受 env 管着 */}
       {!configured && envActive && (
         <Typography.Text type="warning" style={{ fontSize: 12 }}>
           {t("ui.settings_translation_env_active", { value: effective })}
         </Typography.Text>
       )}
+      <Space.Compact style={{ width: "100%" }}>
+        <Input
+          id="settings-translation-rpm"
+          value={rpmValue}
+          onChange={(e) => setRpmValue(e.target.value)}
+          placeholder={t("ui.settings_translation_rpm_zero")}
+          addonBefore={t("ui.settings_translation_rpm")}
+          inputMode="numeric"
+          allowClear
+        />
+        <Button type="primary" loading={busy} onClick={() => void save()}>
+          {t("ui.settings_translation_save")}
+        </Button>
+      </Space.Compact>
+      <Space size={6} wrap>
+        <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+          {t("ui.settings_translation_rpm_preset")}
+        </Typography.Text>
+        <Button size="small" onClick={() => setRpmValue("60")}>
+          {t("ui.settings_translation_rpm_recommended")}
+        </Button>
+        <Button size="small" onClick={() => setRpmValue("120")}>
+          120
+        </Button>
+        <Button size="small" onClick={() => setRpmValue("0")}>
+          {t("ui.settings_translation_rpm_zero")}
+        </Button>
+      </Space>
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        {t("ui.settings_translation_rpm_max_hint", { max: maxRpm })}
+      </Typography.Text>
+      {rpmEnvActive && (
+        <Typography.Text type="warning" style={{ fontSize: 12 }}>
+          {t("ui.settings_translation_rpm_env_active", { value: effectiveRpm })}
+        </Typography.Text>
+      )}
+      {/* 秒/请求保留为精确设置；与 RPM 同时填写时取更慢的那个 */}
       <Space.Compact style={{ width: "100%" }}>
         <Input
           id="settings-translation-interval"
@@ -971,9 +1116,6 @@ function TranslationSection({ active }: { active: boolean }) {
           inputMode="decimal"
           allowClear
         />
-        <Button type="primary" loading={busy} onClick={() => void save()}>
-          {t("ui.settings_translation_save")}
-        </Button>
       </Space.Compact>
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         {t("ui.settings_translation_max_hint", { max: maxSeconds })}
@@ -981,10 +1123,112 @@ function TranslationSection({ active }: { active: boolean }) {
       <Typography.Text type="secondary" style={{ fontSize: 12 }}>
         {t("ui.settings_translation_env_note")}
       </Typography.Text>
-      {/* 让"当前生效"对未配置/显式 0 两种状态可区分 */}
-      {!configured && (
-        <Tag color="default">{t("ui.settings_translation_zero")}</Tag>
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        {t("ui.settings_translation_rpm_env_note")}
+      </Typography.Text>
+      {/* 备用引擎链：主引擎失败时按顺序切换（见 pdf2zh.failover） */}
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        {t("ui.settings_translation_fallback_hint")}
+      </Typography.Text>
+      <Select
+        mode="multiple"
+        allowClear
+        style={{ width: "100%" }}
+        placeholder={t("ui.settings_translation_fallback_ph")}
+        value={fallbackEngines}
+        onChange={(names) => setFallbackEngines(names)}
+        options={buildEngineOptions(engines, t)}
+        filterOption={engineFilterOption}
+      />
+      {fallbackEnv && (
+        <Typography.Text type="warning" style={{ fontSize: 12 }}>
+          {t("ui.settings_translation_fallback_env", { value: fallbackEnv })}
+        </Typography.Text>
       )}
+    </Space>
+  );
+}
+
+function CacheSection({ active }: { active: boolean }) {
+  /* 缓存维护：legacy 缓存没有自动淘汰（实测本机 1.28 GB / 547k 行），
+     桌面端需要一个查看/裁剪/清空的入口，而不是让用户手删 ~/.cache/pdf2zh。 */
+  const { t } = useTranslation();
+  const [stats, setStats] = useState<CacheStats | null>(null);
+  const [maxRows, setMaxRows] = useState("200000");
+  const [busy, setBusy] = useState(false);
+
+  async function refresh() {
+    try {
+      setStats(await getCacheStats());
+    } catch {
+      /* 服务未就绪：保持空态 */
+    }
+  }
+
+  useEffect(() => {
+    if (active) void refresh();
+  }, [active]);
+
+  async function prune() {
+    const rows = Number(maxRows);
+    if (!Number.isInteger(rows) || rows < 0) {
+      void message.error(t("ui.settings_cache_rows_bad"));
+      return;
+    }
+    setBusy(true);
+    try {
+      const res = await pruneCache(rows);
+      void message.success(t("ui.settings_cache_pruned", { n: res.deleted }));
+      setStats(res.after);
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function clear() {
+    setBusy(true);
+    try {
+      const res = await clearCache();
+      void message.success(t("ui.settings_cache_cleared", { n: res.deleted }));
+      setStats(res.after);
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Space direction="vertical" size={8} style={{ width: "100%" }}>
+      <Typography.Text type="secondary" style={{ fontSize: 12 }}>
+        {stats
+          ? t("ui.settings_cache_stats", {
+              rows: stats.rows ?? "?",
+              mb: stats.size_mb,
+            })
+          : t("ui.settings_cache_loading")}
+      </Typography.Text>
+      {stats && (
+        <Typography.Text code style={{ fontSize: 11, wordBreak: "break-all" }}>
+          {stats.db_path}
+        </Typography.Text>
+      )}
+      <Space.Compact style={{ width: "100%" }}>
+        <Input
+          value={maxRows}
+          onChange={(e) => setMaxRows(e.target.value)}
+          addonBefore={t("ui.settings_cache_keep_rows")}
+          inputMode="numeric"
+        />
+        <Button loading={busy} onClick={() => void prune()}>
+          {t("ui.settings_cache_prune")}
+        </Button>
+      </Space.Compact>
+      <Button danger size="small" loading={busy} onClick={() => void clear()}>
+        {t("ui.settings_cache_clear")}
+      </Button>
     </Space>
   );
 }
@@ -1032,6 +1276,7 @@ export default function SettingsDrawer({ open, onClose }: Props) {
         t("ui.settings_translation"),
         <TranslationSection active={open} />,
       )}
+      {section(t("ui.settings_cache"), <CacheSection active={open} />)}
       {section(
         t("ui.settings_glossaries"),
         <Space direction="vertical" size={6} style={{ width: "100%" }}>

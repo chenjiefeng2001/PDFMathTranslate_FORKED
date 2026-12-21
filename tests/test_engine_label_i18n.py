@@ -260,6 +260,16 @@ _THROTTLE_KEYS = (
     "settings_translation_hint",
     "settings_translation_interval",
     "settings_translation_zero",
+    "settings_translation_rpm",
+    "settings_translation_rpm_zero",
+    "settings_translation_rpm_preset",
+    "settings_translation_rpm_recommended",
+    "settings_translation_rpm_max_hint",
+    "settings_translation_default_rpm",
+    "settings_translation_rpm_bad_format",
+    "settings_translation_rpm_out_of_range",
+    "settings_translation_rpm_env_note",
+    "settings_translation_rpm_env_active",
     "settings_translation_save",
     "settings_translation_saved",
     "settings_translation_max_hint",
@@ -336,7 +346,7 @@ def test_throttle_setting_is_read_at_runtime():
             encoding="utf-8"
         )
     )
-    assert "def _request_interval()" in src, "没有运行时读取入口"
+    assert "def _request_interval(" in src, "没有运行时读取入口"
     # 反面：模块级不许再残留一个同名常量（那会让人以为导入期算一次就够）
     assert (
         "_MIN_REQUEST_INTERVAL = float(" not in src

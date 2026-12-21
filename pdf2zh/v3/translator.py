@@ -125,6 +125,33 @@ class OpenAIProvider(LLMProvider):
         )
 
 
+class CallableLLMProvider(LLMProvider):
+    """LLMProvider backed by a plain text translation callable.
+
+    桥接层：把 legacy 翻译引擎（``build_translator`` 产物）接进 V3/V4 的
+    session/provider 体系。此前 ``TranslationSession`` 默认落到
+    ``MockLLMProvider``，V4 路径会把 ``"[gpt-4o] 原文"`` 之类的占位文本当成
+    译文写进文档并标记成功。
+    """
+
+    def __init__(self, translate_fn, provider_name: str = "legacy"):
+        self._translate_fn = translate_fn
+        self._provider_name = provider_name
+
+    def complete(self, messages, **kwargs):
+        text = "\n\n".join(
+            str(m.get("content", "")) for m in messages if m.get("content")
+        )
+        start = time.time()
+        out = self._translate_fn(text)
+        return LLMResponse(
+            text=out or "",
+            model=kwargs.get("model", self._provider_name),
+            provider=self._provider_name,
+            latency_ms=round((time.time() - start) * 1000, 1),
+        )
+
+
 class OpenCodeProvider(LLMProvider):
     """LLMProvider backed by the opencode CLI / `opencode serve` HTTP API.
 
@@ -628,6 +655,7 @@ __all__ = [
     "LLMResponse",
     "LLMProvider",
     "MockLLMProvider",
+    "CallableLLMProvider",
     "OpenAIProvider",
     "PostProcessResult",
     "PostProcessor",

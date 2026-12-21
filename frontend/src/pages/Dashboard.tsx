@@ -11,7 +11,10 @@ import {
   InputNumber,
   List,
   Progress as MiniProgress,
+  Row,
+  Col,
   Select,
+  Steps,
   Space,
   Switch,
   Tag,
@@ -31,6 +34,7 @@ import {
   listGlossaries,
   listTasks,
   selftestMagicpdf,
+  pickDirectory,
 } from "../api/endpoints";
 import type { IngestBackend } from "../api/endpoints";
 import type { ResultFile, TaskState } from "../api/types";
@@ -41,14 +45,15 @@ import {
   engineFilterOption,
 } from "../components/engineOptions";
 import { useAppStore } from "../stores/taskStore";
-import { hasDiagnostics } from "./DiagnosticsPanel";
-import DiagnosticsPanel from "./DiagnosticsPanel";
+import { hasDiagnostics } from "../utils/diagnostics";
 import ProgressPanel, { statusLabelKey } from "./ProgressPanel";
 import { ArtifactRow, BatchSaveToFolder, ZipDownload } from "../components/ArtifactPanel";
 
 // pdfjs-dist（主库 ~1MB + worker 1.26MB）仅在预览渲染时才需要；
 // 惰性加载把它拆出首屏 bundle。
 const PdfPreview = lazy(() => import("./PdfPreview"));
+// 诊断面板只在有诊断数据时才渲染：惰性加载让它不进首屏 chunk。
+const DiagnosticsPanel = lazy(() => import("./DiagnosticsPanel"));
 
 const LANGS = [
   "auto", "zh-CN", "zh-TW", "en", "ja", "ko",
@@ -282,9 +287,26 @@ export default function Dashboard() {
     .map((f) => f.name)
     .filter((n): n is string => !!n);
 
+  const currentStep =
+    !active ? (selectedCount > 0 ? 1 : 0) : isTerminal(active.status) ? 3 : 2;
+
   return (
-    <div style={{ maxWidth: 960, margin: "0 auto", padding: 24, display: "grid", gap: 16 }}>
+    <div style={{ maxWidth: 1280, margin: "0 auto", padding: 24 }}>
       {error && <Alert type="error" showIcon message={error} />}
+
+      <Steps
+        current={currentStep}
+        style={{ marginBottom: 24 }}
+        items={[
+          { title: t("ui.section_upload") },
+          { title: t("ui.section_config") },
+          { title: t("ui.progress_translate") },
+          { title: t("ui.section_preview") },
+        ]}
+      />
+
+      <Row gutter={[24, 24]}>
+        <Col xs={24} lg={15}>
 
       <Form
         form={form}
@@ -389,6 +411,9 @@ export default function Dashboard() {
                 label: t("ui.config_advanced"),
                 children: (
                   <Space direction="vertical" size={12} style={{ width: "100%" }}>
+                    <Typography.Text strong>
+                      {t("ui.config_section_processing", { defaultValue: "处理参数" })}
+                    </Typography.Text>
                     <Space wrap size={12}>
                       <Form.Item label={t("ui.config_threads")} name="threads">
                         <InputNumber min={1} max={32} />
@@ -431,6 +456,9 @@ export default function Dashboard() {
                         />
                       </Form.Item>
                     </Space>
+                    <Typography.Text strong>
+                      {t("ui.config_section_jina", { defaultValue: "Jina OCR" })}
+                    </Typography.Text>
                     <Space wrap size={12}>
                       <Form.Item
                         label={t("ui.config_jina_model")}
@@ -542,6 +570,9 @@ export default function Dashboard() {
                         <Switch />
                       </Form.Item>
                     </Space>
+                    <Typography.Text strong>
+                      {t("ui.config_section_modes", { defaultValue: "模式与缓存" })}
+                    </Typography.Text>
                     <Space wrap size={12}>
                       <Form.Item label={t("ui.config_mode")} name="mode_choice" tooltip={t("ui.config_mode_info")}>
                         <Select
@@ -587,6 +618,9 @@ export default function Dashboard() {
                         <Switch />
                       </Form.Item>
                     </Space>
+                    <Typography.Text strong>
+                      {t("ui.config_section_mineru", { defaultValue: "MinerU 与输出" })}
+                    </Typography.Text>
                     <Space wrap size={12}>
                       <Form.Item label={t("ui.config_backend")} name="backend" tooltip={t("ui.config_backend_info")}>
                         <Select
@@ -702,18 +736,22 @@ export default function Dashboard() {
                           placeholder={t("ui.config_output_dir_ph")}
                           allowClear
                           addonAfter={
-                            isTauri() ? (
-                              <FolderOpenOutlined
-                                style={{ cursor: "pointer" }}
-                                onClick={() => {
+                            <FolderOpenOutlined
+                              style={{ cursor: "pointer" }}
+                              onClick={() => {
+                                if (isTauri()) {
                                   void pickExistingDirectory(
                                     t("ui.download_folder_pick_title"),
                                   ).then((dir) => {
                                     if (dir) form.setFieldValue("output_dir", dir);
                                   });
-                                }}
-                              />
-                            ) : undefined
+                                } else {
+                                  void pickDirectory(t("ui.download_folder_pick_title")).then((res) => {
+                                    if (res?.path) form.setFieldValue("output_dir", res.path);
+                                  });
+                                }
+                              }}
+                            />
                           }
                         />
                       </Form.Item>
@@ -770,83 +808,90 @@ export default function Dashboard() {
           </Button>
         </Card>
       </Form>
+        </Col>
 
-      {/* 执行状态（进度条 / 阶段 / 控制按钮 / 日志） */}
-      {active && (
-        <Card title={t("ui.section_progress")}>
-          <ProgressPanel
-            task={active}
-            connected={connected}
-            logs={logs[active.task_id] ?? []}
-            onPause={() => void control("pause")}
-            onResume={() => void control("resume")}
-            onSkip={() => void control("skip")}
-            onCancel={() => void cancelActive()}
-          />
-        </Card>
-      )}
+        <Col xs={24} lg={9}>
+          <div style={{ position: "sticky", top: 80, display: "grid", gap: 16 }}>
+            {/* 执行状态（进度条 / 阶段 / 控制按钮 / 日志） */}
+            {active && (
+              <Card title={t("ui.section_progress")}>
+                <ProgressPanel
+                  task={active}
+                  connected={connected}
+                  logs={logs[active.task_id] ?? []}
+                  onPause={() => void control("pause")}
+                  onResume={() => void control("resume")}
+                  onSkip={() => void control("skip")}
+                  onCancel={() => void cancelActive()}
+                />
+              </Card>
+            )}
 
-      {/* 任务历史 */}
-      {history.length > 0 && (
-        <Card size="small" title={t("ui.task_history")}>
-          <List
-            size="small"
-            dataSource={history.slice(0, 10)}
-            renderItem={(item) => (
-              <List.Item
-                style={{
-                  cursor: "pointer",
-                  background: item.task_id === activeId ? "var(--color-accent-soft)" : undefined,
-                  borderRadius: 6,
-                  paddingInline: 8,
-                }}
-                onClick={() => useAppStore.getState().setActive(item.task_id)}
-              >
-                <Space wrap size={10} style={{ width: "100%" }}>
-                  <StatusTag status={item.status} />
-                  <span style={{ fontFamily: "var(--text-font-mono)", fontSize: 12 }}>{item.task_id}</span>
-                  <MiniProgress
-                    percent={Math.round(item.progress)}
-                    size="small"
-                    style={{ width: 110, margin: 0 }}
-                    showInfo={false}
-                  />
-                  <span style={{ fontSize: 12, opacity: 0.7 }}>
-                    {Math.round(item.progress)}%
-                  </span>
-                  <span style={{ fontSize: 12, opacity: 0.55 }}>
-                    {new Date(item.created_at * 1000).toLocaleString()}
-                  </span>
+            {/* 任务历史 */}
+            {history.length > 0 && (
+              <Card size="small" title={t("ui.task_history")}>
+                <List
+                  size="small"
+                  dataSource={history.slice(0, 10)}
+                  renderItem={(item) => (
+                    <List.Item
+                      style={{
+                        cursor: "pointer",
+                        background: item.task_id === activeId ? "var(--color-accent-soft)" : undefined,
+                        borderRadius: 6,
+                        paddingInline: 8,
+                      }}
+                      onClick={() => useAppStore.getState().setActive(item.task_id)}
+                    >
+                      <Space wrap size={10} style={{ width: "100%" }}>
+                        <StatusTag status={item.status} />
+                        <span style={{ fontFamily: "var(--text-font-mono)", fontSize: 12 }}>{item.task_id}</span>
+                        <MiniProgress
+                          percent={Math.round(item.progress)}
+                          size="small"
+                          style={{ width: 110, margin: 0 }}
+                          showInfo={false}
+                        />
+                        <span style={{ fontSize: 12, opacity: 0.7 }}>
+                          {Math.round(item.progress)}%
+                        </span>
+                        <span style={{ fontSize: 12, opacity: 0.55 }}>
+                          {new Date(item.created_at * 1000).toLocaleString()}
+                        </span>
+                      </Space>
+                    </List.Item>
+                  )}
+                />
+              </Card>
+            )}
+
+            {/* 诊断与质量评分（深度面板） */}
+            {active && hasDiagnostics(active) && (
+              <Card size="small" title={t("ui.section_diagnostics")}>
+                <Space direction="vertical" style={{ width: "100%" }}>
+                  {active.diagnostic_summary && <div>{active.diagnostic_summary}</div>}
+                  {active.quality_scores && (
+                    <Space wrap>
+                      {Object.entries(active.quality_scores).map(([k, v]) => (
+                        <Tag key={k}>
+                          {k}: {typeof v === "number" ? v.toFixed(2) : String(v)}
+                        </Tag>
+                      ))}
+                    </Space>
+                  )}
+                  <Suspense fallback={null}>
+                    <DiagnosticsPanel task={active} />
+                  </Suspense>
                 </Space>
-              </List.Item>
+              </Card>
             )}
-          />
-        </Card>
-      )}
+          </div>
+        </Col>
+      </Row>
 
-      {/* 诊断与质量评分（深度面板） */}
-      {active && hasDiagnostics(active) && (
-        <Card size="small" title={t("ui.section_diagnostics")}>
-          <Space direction="vertical" style={{ width: "100%" }}>
-            {active.diagnostic_summary && <div>{active.diagnostic_summary}</div>}
-            {active.quality_scores && (
-              <Space wrap>
-                {Object.entries(active.quality_scores).map(([k, v]) => (
-                  <Tag key={k}>
-                    {k}: {typeof v === "number" ? v.toFixed(2) : String(v)}
-                  </Tag>
-                ))}
-              </Space>
-            )}
-            <DiagnosticsPanel task={active} />
-          </Space>
-        </Card>
-      )}
-
-      {/* 预览与下载：顶部聚合动作（ZIP/批量入夹），产物为列表行——
-          点行即预览，行内图标负责单个另存；替代原先的按钮横向堆砌。 */}
+      {/* 预览与下载 */}
       {activeId && (
-        <Card title={t("ui.section_preview")}>
+        <Card title={t("ui.section_preview")} style={{ marginTop: 24 }}>
           {/* 批量失败明细 */}
           {(active?.failed_files ?? 0) > 0 && (
             <Alert
@@ -899,8 +944,6 @@ export default function Dashboard() {
                   key: i,
                   name: f.name || `artifact-${i}`,
                   url: artifactUrl(activeId, i),
-                  // 只有 PDF 能预览。DOCX 输入的产物同样落到这里，
-                  // 此前照样渲染 PdfPreview 并必然失败，提示「预览不可用」。
                   previewable: /\.pdf$/i.test(f.name || ""),
                 }))}
                 renderItem={(item) => (

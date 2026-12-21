@@ -27,7 +27,8 @@ cargo run                     # PDF2ZH_PYTHON 指向装有 pdf2zh 的解释器�
 ```
 
 环境变量：
-- `PDF2ZH_API_PORT`（默认 11009）
+- `PDF2ZH_API_PORT`（默认 11009；内置 sidecar 模式下生效）
+- `PDF2ZH_API_URL`（设置后跳过 sidecar，直接连接该后端地址）
 - `PDF2ZH_PYTHON`（默认 `python`；分发打包时应指向捆绑的 sidecar 解释器）
 
 ## 分发路径

@@ -9,6 +9,7 @@ Provides:
 
 from __future__ import annotations
 
+import html
 import os
 from typing import Any, List, Optional
 
@@ -55,6 +56,12 @@ def _summary_item_from_obj(obj: Any) -> Optional[dict]:
             val = getattr(obj, attr)
             if val is not None:
                 item[attr] = val
+    # size 缺失时回退到 stat 文件大小，避免摘要一律显示 "?"。
+    if "size" not in item and "path" in item:
+        try:
+            item["size"] = os.path.getsize(item["path"])
+        except OSError:
+            pass
     return item if item else None
 
 
@@ -97,7 +104,15 @@ def build_file_summary_html(files: Any) -> str:
         name = str(item.get("name") or item.get("path") or "unknown")
         # gr.File prefixes "tmp/" when a file is uploaded through the browser
         base = os.path.basename(name.replace("\\", "/"))
+        base = html.escape(base)
         size = item.get("size")
+        if size is None:
+            path = item.get("path")
+            if path:
+                try:
+                    size = os.path.getsize(path)
+                except OSError:
+                    size = None
         label = _human_size(size) if size is not None else "?"
         chips.append(
             '<span class="file-summary-item">'

@@ -120,10 +120,13 @@ def reset_rate_state(monkeypatch):
     from pdf2zh.config import ConfigManager
 
     monkeypatch.delenv("PDF2ZH_MIN_REQUEST_INTERVAL", raising=False)
+    monkeypatch.delenv("PDF2ZH_MAX_REQUESTS_PER_MINUTE", raising=False)
     ConfigManager.set(translator._MIN_REQUEST_INTERVAL_KEY, None)
+    ConfigManager.set(translator._MAX_REQUESTS_PER_MINUTE_KEY, None)
     translator._last_request_at = 0.0
     yield
     ConfigManager.set(translator._MIN_REQUEST_INTERVAL_KEY, None)
+    ConfigManager.set(translator._MAX_REQUESTS_PER_MINUTE_KEY, None)
     translator._last_request_at = 0.0
 
 
@@ -145,6 +148,14 @@ def _install_clock(monkeypatch) -> _VirtualClock:
     clock = _VirtualClock()
     monkeypatch.setattr(translator, "time", _FakeTime(clock))
     return clock
+
+
+def _set_rpm(rpm):
+    """设置 RPM：与 ``_set_interval`` 一样同时写环境变量与 ConfigManager。"""
+    from pdf2zh.config import ConfigManager
+
+    os.environ[translator._MAX_REQUESTS_PER_MINUTE_ENV] = str(rpm)
+    ConfigManager.set(translator._MAX_REQUESTS_PER_MINUTE_KEY, rpm)
 
 
 # --------------------------------------------------------------------------
@@ -196,6 +207,83 @@ def test_bad_config_falls_back_to_no_throttle(reset_rate_state, bad):
 
     ConfigManager.set(translator._MIN_REQUEST_INTERVAL_KEY, bad)
     assert translator._request_interval() == 0.0
+
+
+# --------------------------------------------------------------------------
+# RPM：用户更容易理解的等价设置
+# --------------------------------------------------------------------------
+def test_rpm_is_converted_to_interval(reset_rate_state):
+    """60 RPM = 每秒 1 次；120 RPM = 0.5 秒。"""
+    _set_rpm(60)
+    assert translator._request_interval() == pytest.approx(1.0)
+
+    _set_rpm(120)
+    assert translator._request_interval() == pytest.approx(0.5)
+
+
+def test_rpm_env_var_is_the_fallback(reset_rate_state):
+    from pdf2zh.config import ConfigManager
+
+    os.environ[translator._MAX_REQUESTS_PER_MINUTE_ENV] = "30"
+    assert translator._request_interval() == pytest.approx(2.0)
+
+    ConfigManager.set(translator._MAX_REQUESTS_PER_MINUTE_KEY, 60)
+    assert translator._request_interval() == pytest.approx(1.0), "GUI 的值应优先"
+
+    ConfigManager.set(translator._MAX_REQUESTS_PER_MINUTE_KEY, None)
+    assert translator._request_interval() == pytest.approx(2.0), "清掉后回退环境变量"
+
+
+def test_interval_and_rpm_take_the_slower_one(reset_rate_state):
+    """两个设置同时存在时不能互相抵消 —— 取更保守的那个。"""
+    _set_interval(0.2)
+    _set_rpm(60)
+    assert translator._request_interval() == pytest.approx(1.0)
+
+    _set_interval(3.0)
+    _set_rpm(600)  # 0.1s
+    assert translator._request_interval() == pytest.approx(3.0)
+
+
+def test_explicit_zero_disables_engine_default(reset_rate_state):
+    """显式 0 必须是逃生口：不能又被引擎默认值悄悄加回限速。"""
+    from pdf2zh.config import ConfigManager
+
+    assert translator._request_interval(60.0) == pytest.approx(1.0), "未配置时用默认"
+
+    ConfigManager.set(translator._MIN_REQUEST_INTERVAL_KEY, 0)
+    assert translator._request_interval(60.0) == 0.0, "0 间隔应关闭默认 RPM"
+
+    ConfigManager.set(translator._MIN_REQUEST_INTERVAL_KEY, None)
+    ConfigManager.set(translator._MAX_REQUESTS_PER_MINUTE_KEY, 0)
+    assert translator._request_interval(60.0) == 0.0, "0 RPM 应关闭默认 RPM"
+
+
+def test_bad_rpm_falls_back_to_engine_default(reset_rate_state):
+    """RPM 配错时退回引擎默认值 —— 匿名端点宁可慢一点也别打爆。"""
+    from pdf2zh.config import ConfigManager
+
+    ConfigManager.set(translator._MAX_REQUESTS_PER_MINUTE_KEY, "abc")
+    assert translator._request_interval(60.0) == pytest.approx(1.0)
+
+
+def test_engine_default_rpm_applies_at_translate_time(reset_rate_state, monkeypatch):
+    """``default_rpm`` 要真的落到请求上，而不只是 ``_request_interval`` 的算术。"""
+    clock = _install_clock(monkeypatch)
+    t = _make_translator(clock)
+    t.default_rpm = 60.0
+
+    for _ in range(3):
+        t.translate("a")
+
+    gaps = [b - a for a, b in zip(t._started, t._started[1:])]
+    assert gaps and all(g >= 1.0 - 1e-9 for g in gaps), f"默认 RPM 没生效：{gaps}"
+
+
+def test_anonymous_engines_ship_a_default_rpm():
+    """Google/Bing 不靠用户设置才有保护 —— 默认值就是第一道防线。"""
+    assert translator.GoogleTranslator.default_rpm == 60.0
+    assert translator.BingTranslator.default_rpm == 60.0
 
 
 # --------------------------------------------------------------------------

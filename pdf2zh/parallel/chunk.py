@@ -86,6 +86,10 @@ class ChunkTask:
 
     chunk_pages: Tuple[int, ...] = ()
     fp_bytes: bytes = b""
+    #: 共享 PDF 源文件路径（优先于 fp_bytes）。旧实现把整份 PDF 随每个
+    #: chunk pickle 进进程池：N 个块 = N 份文档字节的 IPC 拷贝。改成一次落盘、
+    #: 各 worker 只读打开，主进程在全部块完成后删除。
+    fp_path: str = ""
     page_xref_map: Optional[dict] = None
     cancel_event: Optional[object] = None  # 仅 CancelToken 或 None
     # 8.1.2: 调用方 pages 子集（None=全部）。worker 侧与 chunk_pages 取交集，

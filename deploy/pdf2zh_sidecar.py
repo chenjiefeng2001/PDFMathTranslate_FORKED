@@ -8,8 +8,21 @@
 
 import argparse
 import multiprocessing
+import os
 import sys
 import time
+
+
+def _default_port() -> int:
+    raw = (os.environ.get("PDF2ZH_API_PORT") or "").strip()
+    if raw:
+        try:
+            port = int(raw)
+            if 1 <= port <= 65535:
+                return port
+        except ValueError:
+            pass
+    return 11009
 
 
 def bootstrap_network() -> None:
@@ -48,7 +61,7 @@ def main() -> int:
     multiprocessing.freeze_support()
 
     parser = argparse.ArgumentParser(description="pdf2zh REST/SSE sidecar")
-    parser.add_argument("--port", type=int, default=11009)
+    parser.add_argument("--port", type=int, default=_default_port())
     args, _ = parser.parse_known_args()
 
     import logging

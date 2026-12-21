@@ -67,6 +67,29 @@ function stepIndexForPercent(pct: number, status: string): number {
   return PIPELINE.length - 1;
 }
 
+// 批量任务的总体进度会被文件数稀释（如 10 文件时单文件翻译只占 4-7%），
+// 若仍按百分比推导步骤，翻译中也会被误判为「解析」。按后端上报的 stage
+// 推导当前步骤，避免显示与实际阶段不符。
+function stepIndexForStage(stage: string, status: string): number {
+  if (status === "completed") return PIPELINE.length;
+  const map: Record<string, number> = {
+    pending: 0,
+    queued: 0,
+    running: 0,
+    parsing: 1,
+    normalizing: 1,
+    analyzing: 1,
+    planning: 1,
+    translating: 2,
+    layouting: 3,
+    rendering: 4,
+    evaluating: 4,
+    repairing: 4,
+  };
+  if (Object.prototype.hasOwnProperty.call(map, stage)) return map[stage];
+  return stepIndexForPercent(0, status);
+}
+
 export function statusLabelKey(status: string): string {
   switch (status) {
     case "pending":
@@ -141,7 +164,7 @@ export default function ProgressPanel({
   }
   const percent = maxPctRef.current;
 
-  const currentIdx = stepIndexForPercent(percent, task.status);
+  const currentIdx = stepIndexForStage(task.stage || task.status, task.status);
 
   const stepStatus = failed
     ? "error"

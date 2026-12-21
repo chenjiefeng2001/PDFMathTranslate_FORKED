@@ -60,7 +60,7 @@ from pdf2zh.translator import (
     XinferenceTranslator,
     ZhipuTranslator,
     X302AITranslator,
-    build_translator,
+    get_shared_translator as build_translator,
     TranslationRateLimitError,
 )
 

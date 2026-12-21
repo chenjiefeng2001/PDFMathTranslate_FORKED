@@ -5,14 +5,17 @@ import { MoonOutlined, SettingOutlined, SunOutlined } from "@ant-design/icons";
 import zhCN from "antd/locale/zh_CN";
 import enUS from "antd/locale/en_US";
 import type { ReactNode } from "react";
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import tokens from "../../../pdf2zh/gui/assets/generated/tokens/tokens.json";
 import { getHealth } from "../api/endpoints";
 import { currentLang, switchLang } from "../i18n";
 import type { Lang } from "../i18n";
 import { useSettingsStore } from "../stores/settingsStore";
-import SettingsDrawer from "../pages/SettingsDrawer";
+
+// 设置抽屉只在用户打开时才需要：惰性加载避免把 38KB 的页面逻辑
+// （以及它引用的组件）放进首屏 chunk。
+const SettingsDrawer = lazy(() => import("../pages/SettingsDrawer"));
 
 const BRAND = (tokens as { light: Record<string, string> }).light["color_accent"] || "#165dff";
 
@@ -195,7 +198,14 @@ export function AppShell({ children }: { children: ReactNode }) {
           <ReadyGate>{children}</ReadyGate>
         </main>
       </div>
-      <SettingsDrawer open={settingsOpen} onClose={() => setSettingsOpen(false)} />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsDrawer
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+          />
+        </Suspense>
+      )}
     </ConfigProvider>
   );
 }

@@ -120,6 +120,8 @@ proxy). Passing `allow_origins=["*"]` is **ignored** and logged as a warning.
 | `GET` | `/api/engines` | `[{ "name", "label", "envs": [{ "key", "configured" }] }]` — credential **values** are never returned. |
 | `GET` | `/api/engines/{name}/envs` | `{ "name", "envs": [{ "key", "configured", "masked" }] }`. `masked` is `""` (unset) or `abc****wxyz`. `404` if the engine is unknown. |
 | `PUT` | `/api/engines/{name}/envs` | Body `{"envs": {"KEY": "value"}}`; `null` or `""` clears a key. Returns the same shape as the GET. `400` on unknown keys, `422` on a malformed body. |
+| `GET` | `/api/engines/{name}/metrics` | `{ "name", "requests", "ok", "errors", "rate_limited", "cache_hits", "avg_latency_s", "last_error" }` — per-process counters. |
+| `POST` | `/api/engines/{name}/test` | Always `200`: `{ "ok": true, "engine", "latency_ms", "sample" }` or `{ "ok": false, "engine", "latency_ms", "error" }`. Performs one real uncached translation with the saved credentials. |
 
 #### Translation throttling
 
@@ -135,8 +137,8 @@ process is running — a setting frozen at import time would never take effect.
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/settings/translation` | `{ "min_request_interval", "max_request_interval", "configured", "sources": { "config", "env" } }` |
-| `PUT` | `/api/settings/translation` | Body `{"min_request_interval": <seconds>}`; `""` or `null` clears the user setting. `400` on non-numeric, negative, or above `max_request_interval` (60). |
+| `GET` | `/api/settings/translation` | `{ "min_request_interval", "max_request_interval", "configured", "max_requests_per_minute", "max_requests_per_minute_limit", "configured_rpm", "engine_default_rpm", "fallback_engines", "fallback_engines_env", "sources": { "config", "env", "rpm_config", "rpm_env" } }` |
+| `PUT` | `/api/settings/translation` | Body `{"min_request_interval": <seconds>, "max_requests_per_minute": <rpm>, "fallback_engines": "bing,deepl"}`; `""` or `null` clears a value, explicit `0` disables throttling. `400` on non-numeric, negative, above the documented maxima (60 s / 6000 RPM), or an unknown fallback engine. |
 
 Precedence: `ConfigManager` (written by this endpoint / the GUI) wins over the
 `PDF2ZH_MIN_REQUEST_INTERVAL` environment variable, which remains the fallback
@@ -165,6 +167,17 @@ curl -X PUT http://127.0.0.1:11009/api/engines/google/envs \
   -H "Content-Type: application/json" \
   -d '{"envs": {"GOOGLE_TRANSLATE": ""}}'
 ```
+
+#### Cache maintenance
+
+The translation cache (SQLite, `~/.cache/pdf2zh/cache.v1.db`) has no automatic
+eviction; these endpoints let a client inspect and trim it.
+
+| Method | Path | Description |
+|---|---|---|
+| `GET` | `/api/cache/stats` | `{ "db_path", "rows", "size_bytes", "size_mb", "memo_entries" }`. |
+| `POST` | `/api/cache/prune` | Body `{"max_rows": 200000, "vacuum": false}` (both optional). Keeps the newest `max_rows` rows; `vacuum: true` also returns disk space (slow on large DBs). Returns `{ "deleted", "vacuum", "before", "after" }`. `400` on a non-integer or out-of-range `max_rows`. |
+| `DELETE` | `/api/cache` | Clears the translation cache and file-hash records (generated PDFs are untouched). Returns `{ "deleted", "before", "after" }`. |
 
 ### <h3 id="api-http-tasks">Tasks</h3>
 
@@ -347,6 +360,7 @@ reports progress.
 | `GET` | `/api/setup/mineru/cuda` | `{ "running", "done", "error", "interpreter" }` |
 | `POST` | `/api/setup/jina` | `{"started", "reason"}` — build the isolated Jina OCR runtime. |
 | `GET` | `/api/setup/jina` | `{ "running", "done", "error", "interpreter" }` |
+| `POST` | `/api/pick-directory` | `{ "path": "<abs path>", "error"?: "<message>" }` — opens the OS folder picker (web-mode fallback; Tauri uses its native dialog). |
 
 `hint` fields carry the exact command to run (for example
 `Install the isolated runtime with: pdf2zh-setup-jina`). Each backend has a

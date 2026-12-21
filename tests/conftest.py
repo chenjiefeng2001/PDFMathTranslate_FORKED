@@ -9,7 +9,16 @@
    这里做**唯一实现**，两边都用它。
 """
 
+import os
+import tempfile
 import zlib
+
+# 必须在任何 pdf2zh 模块导入之前生效：pdf2zh.cache 在导入时就执行
+# init_db() 并绑定 SQLite 文件，等到 fixture 阶段再设环境变量已经太晚。
+# 实测代价：测试套件曾直接读写用户真实缓存库（~/.cache/pdf2zh/cache.v1.db），
+# 缓存维护用例把它从 54 万行清到个位数。conftest 先于测试模块导入，
+# setdefault 是唯一可靠且不覆盖用户显式配置的时机。
+os.environ.setdefault("PDF2ZH_CACHE_DIR", tempfile.mkdtemp(prefix="pdf2zh-test-cache-"))
 
 import pytest
 import pymupdf
@@ -173,13 +182,131 @@ def _isolated_translation_settings(monkeypatch):
     依赖"上一个用例留下的设置"，还原只会把污染固化。
     """
     from pdf2zh.config import ConfigManager
-    from pdf2zh.translator import _MIN_REQUEST_INTERVAL_KEY
+    from pdf2zh.translator import (
+        _MAX_REQUESTS_PER_MINUTE_KEY,
+        _MIN_REQUEST_INTERVAL_KEY,
+    )
 
     monkeypatch.delenv("PDF2ZH_MIN_REQUEST_INTERVAL", raising=False)
+    monkeypatch.delenv("PDF2ZH_MAX_REQUESTS_PER_MINUTE", raising=False)
+    monkeypatch.delenv("PDF2ZH_FALLBACK_ENGINES", raising=False)
     ConfigManager.set(_MIN_REQUEST_INTERVAL_KEY, None)
+    ConfigManager.set(_MAX_REQUESTS_PER_MINUTE_KEY, None)
+    # 备用引擎链同样会改变 build_translator 的返回类型：残留值会让后续
+    # 用例意外拿到 FailoverTranslator。
+    ConfigManager.set("fallback_engines", None)
     yield
     # 不还原：留在 None 上
     ConfigManager.set(_MIN_REQUEST_INTERVAL_KEY, None)
+    ConfigManager.set(_MAX_REQUESTS_PER_MINUTE_KEY, None)
+    ConfigManager.set("fallback_engines", None)
+
+
+# --------------------------------------------------------------------------
+# 攒批 flush 线程：测试里短命化并回收
+# --------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _short_lived_batch_flushers(monkeypatch):
+    """空闲 flush 线程在测试里 0.5s 退出，并在用例结束后等它退出。
+
+    生产值是 300s（避免长驻 sidecar 反复建线程），但在测试里它会让每个
+    ``make_batching_translate_fn`` 的线程活过若干个用例，串到别的用例的
+    stdout/时序窗口里（实测这让一个时序断言偶尔失败）。
+    """
+    import threading
+    import time
+
+    from pdf2zh.v3 import paragraph_batch as pb
+
+    monkeypatch.setattr(pb, "_IDLE_EXIT", 0.5)
+    yield
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        alive = [
+            t
+            for t in threading.enumerate()
+            if t.name == "para-batch-flush" and t.is_alive()
+        ]
+        if not alive:
+            break
+        time.sleep(0.05)
+
+
+# --------------------------------------------------------------------------
+# 缓存写合并：跨用例隔离
+# --------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _flushed_translation_cache():
+    """每个用例前后把攒批的缓存写入落盘。
+
+    待写队列是进程级全局状态：不隔离的话，前一个用例剩下的行会被后一个
+    用例的 flush 一起写掉（计数类断言因此变得顺序相关）。
+    """
+    from pdf2zh.cache import flush_translation_cache
+
+    flush_translation_cache()
+    yield
+    flush_translation_cache()
+
+
+# --------------------------------------------------------------------------
+# 端点健康表：跨用例隔离
+# --------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _isolated_endpoint_health():
+    """每个用例前后清空 Google 端点熔断表。
+
+    它是模块级状态：前一个用例把 ``/m`` 打进冷却后，后一个用例会直接跳过它，
+    于是"调用了几个端点"的断言变成顺序相关的随机红。
+    """
+    from pdf2zh.translator import _reset_endpoint_health
+
+    _reset_endpoint_health()
+    yield
+    _reset_endpoint_health()
+
+
+# --------------------------------------------------------------------------
+# 引擎指标：跨用例隔离
+# --------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _isolated_engine_metrics():
+    """每个用例前后清空引擎指标（模块级状态，否则计数会串用例）。"""
+    from pdf2zh.translator import _reset_engine_metrics
+
+    _reset_engine_metrics()
+    yield
+    _reset_engine_metrics()
+
+
+# --------------------------------------------------------------------------
+# 翻译器复用表：跨用例隔离
+# --------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _isolated_shared_translators():
+    """每个用例前后清空进程级翻译器复用表。
+
+    它跨用例存活时，前一个用例构造的实例（及其缓存/选项/被 mock 的 client）
+    会被后一个用例拿到，表现为莫名其妙的顺序相关失败。
+    """
+    from pdf2zh.translator import _reset_shared_translators
+
+    _reset_shared_translators()
+    yield
+    _reset_shared_translators()
+
+
+# --------------------------------------------------------------------------
+# 跨进程限速：测试默认关闭
+# --------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _in_process_throttle(monkeypatch):
+    """默认走进程内节流：可用假时钟精确控制。
+
+    跨进程限速（pdf2zh.rate_limit）用文件状态与真实时钟，专门的用例在
+    tests/test_cross_process_throttle.py 里显式打开。
+    """
+    monkeypatch.setenv("PDF2ZH_RATE_CROSS_PROCESS", "0")
 
 
 # --------------------------------------------------------------------------

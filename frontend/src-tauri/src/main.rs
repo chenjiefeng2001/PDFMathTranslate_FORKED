@@ -10,12 +10,28 @@
 //!    `window.__PDF2ZH_RUNTIME__.apiBase` —— 前端业务代码零改动。
 //!
 //! 环境变量：
-//! - PDF2ZH_API_PORT（默认 11009）
+//! - PDF2ZH_API_PORT（默认 11009；仅在内置 sidecar 模式下生效）
+//! - PDF2ZH_API_URL  （设置后不再拉起 sidecar，直接连接该后端，如
+//!                    http://127.0.0.1:11009 或远程实例）
 //! - PDF2ZH_PYTHON   （默认 "python"；打包分发时应指向捆绑解释器/sidecar 可执行文件）
 
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
+
+/// Windows `CREATE_NO_WINDOW`：子进程不分配控制台窗口。
+///
+/// sidecar 是 PyInstaller ``console=True`` 的控制台程序（spec 里如此），
+/// 由 GUI 子系统的桌面壳拉起时，Windows 会给它一个新的控制台窗口
+/// （实测子进程树里出现 conhost.exe）。我们本来就把它 stdout/stderr
+/// 重定向到 %TEMP%\pdf2zh-sidecar.log，控制台没有任何用途，
+/// 只是让用户看到多一个黑框。用创建标志隐藏即可，不必重建 sidecar，
+/// 也不影响 multiprocessing 的 spawn worker（它们不需要控制台）。
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 #[cfg(windows)]
 use std::os::windows::ffi::OsStrExt;
@@ -165,9 +181,17 @@ fn sidecar_log_path() -> std::path::PathBuf {
     std::env::temp_dir().join("pdf2zh-sidecar.log")
 }
 
-fn spawn_api_server(port: u16, log_path: &std::path::Path) -> Child {
-    use std::process::Stdio;
+fn sidecar_stdio(log_path: &std::path::Path) -> (Stdio, Stdio) {
+    match std::fs::File::create(log_path) {
+        Ok(file) => match file.try_clone() {
+            Ok(dup) => (file.into(), dup.into()),
+            Err(_) => (Stdio::inherit(), Stdio::inherit()),
+        },
+        Err(_) => (Stdio::inherit(), Stdio::inherit()), // 退回旧行为
+    }
+}
 
+fn spawn_api_server(port: u16, log_path: &std::path::Path) -> Child {
     // 优先级：
     // 1. 捆绑 sidecar onedir 资源（tauri resources：安装目录下
     //    pdf2zh-api-sidecar/pdf2zh-api-sidecar.exe）—— 生产/分发形态；
@@ -191,25 +215,30 @@ fn spawn_api_server(port: u16, log_path: &std::path::Path) -> Child {
                     out.status.code().unwrap_or(-1)
                 );
             }
-            let (out, err): (Stdio, Stdio) = match std::fs::File::create(log_path) {
-                Ok(file) => {
-                    let dup = file.try_clone().expect("clone sidecar log handle");
-                    (file.into(), dup.into())
-                }
-                Err(_) => (Stdio::inherit(), Stdio::inherit()), // 退回旧行为
-            };
-            return Command::new(&candidate)
-                .args(["--port", &port.to_string()])
+            let (out, err) = sidecar_stdio(log_path);
+            let mut cmd = Command::new(&candidate);
+            cmd.args(["--port", &port.to_string()])
                 .stdout(out)
-                .stderr(err)
+                .stderr(err);
+            #[cfg(windows)]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            return cmd
                 .spawn()
                 .unwrap_or_else(|e| panic!("failed to spawn bundled api sidecar: {e}"));
         }
     }
     let python = std::env::var("PDF2ZH_PYTHON").unwrap_or_else(|_| "python".to_string());
-    Command::new(&python)
-        .args(["-m", "pdf2zh.pdf2zh", "--api"])
-        .spawn()
+    let port_arg = port.to_string();
+    let (out, err) = sidecar_stdio(log_path);
+    // 开发后备必须拿到壳层实际注入前端的端口：曾漏传 --port，python 侧又
+    // 硬编码 11009，动态端口下看门狗永远连不上自己的后端（本地启动失败）。
+    let mut cmd = Command::new(&python);
+    cmd.args(["-m", "pdf2zh.pdf2zh", "--api", "--port", &port_arg])
+        .stdout(out)
+        .stderr(err);
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.spawn()
         .expect("failed to spawn pdf2zh API server (check PDF2ZH_PYTHON)")
 }
 
@@ -284,12 +313,37 @@ fn ensure_single_instance() {
 #[cfg(not(windows))]
 fn ensure_single_instance() {}
 
+/// 外部后端模式：设置 ``PDF2ZH_API_URL`` 时不再拉起 sidecar。
+///
+/// sidecar 的唯一职责就是承载 Python 后端；用户若已单独运行后端
+/// （``pdf2zh --api --port N``、远程机器、或者调试时想复用同一个进程），
+/// 再起一个既浪费内存又可能抢缓存库。此时直接把该地址注入前端。
+fn external_api_url() -> Option<String> {
+    std::env::var("PDF2ZH_API_URL")
+        .ok()
+        .map(|v| v.trim().trim_end_matches('/').to_string())
+        .filter(|v| !v.is_empty())
+}
+
 fn main() {
     ensure_single_instance();
-    let port = api_port();
+    let external_api = external_api_url();
+    let port = if external_api.is_some() {
+        0 // 不监听本地端口：没有要探活的子进程
+    } else {
+        api_port()
+    };
     let log_path = sidecar_log_path();
-    let server = spawn_api_server(port, &log_path);
-    let server_slot = Arc::new(Mutex::new(Some(server)));
+    let server_slot = Arc::new(Mutex::new(if external_api.is_some() {
+        None
+    } else {
+        Some(spawn_api_server(port, &log_path))
+    }));
+    let api_base = match &external_api {
+        Some(url) => url.clone(),
+        None => format!("http://127.0.0.1:{port}"),
+    };
+    let spawn_watchdog = external_api.is_none();
     let watchdog_slot = server_slot.clone();
     let exit_slot = server_slot.clone();
 
@@ -308,7 +362,8 @@ fn main() {
         .setup(move |app| {
             // 注入点：页面任何脚本执行之前生效（Phase A/B 约定的宿主接缝）。
             let init_script = format!(
-                "window.__PDF2ZH_RUNTIME__ = {{ apiBase: 'http://127.0.0.1:{port}' }};"
+                "window.__PDF2ZH_RUNTIME__ = {{ apiBase: '{}' }};",
+                api_base
             );
 
             // 主窗口：立即可见。冷启动期（sidecar 导入+绑定端口 ~2-4s）由
@@ -326,6 +381,9 @@ fn main() {
             .build()?;
 
             let handle = app.handle().clone();
+            if !spawn_watchdog {
+                return Ok(());
+            }
             std::thread::spawn(move || {
                 // 看门狗：TCP 探活 + 子进程存活双监测。sidecar 提前死亡
                 // （bind 冲突/依赖损坏）立即失败，不再傻等满超时；超时上限

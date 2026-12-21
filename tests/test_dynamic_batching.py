@@ -345,3 +345,103 @@ class TestNoPermanentHang:
         for i, out in got:
             # 批失败 → 逐段回落 → 单段不含分隔符，因此成功
             assert out == texts[i], f"caller {i} 拿到 {out!r}"
+
+
+class TestEngineInputLimit:
+    """合并请求不得超过引擎单请求上限（Bing 1000 字等）。
+
+    超限时服务商会截断/切分，分隔符随之丢失 → 整批还原失败，还白付一次请求。
+    """
+
+    def test_flusher_budget_shrinks_to_the_engine_limit(self):
+        def inner(text):
+            return text
+
+        inner.max_input_chars = 300
+        fn = make_batching_translate_fn(inner, max_chars=4000, wait=0.01)
+        assert fn.max_input_chars == 300 - len(PARA_BATCH_SEP)
+
+    def test_no_limit_keeps_the_configured_budget(self):
+        fn = make_batching_translate_fn(lambda t: t, max_chars=1234, wait=0.01)
+        assert fn.max_input_chars == 1234
+
+    def test_limit_is_read_from_a_bound_method_owner(self):
+        class Owner:
+            max_input_chars = 500
+
+            def translate(self, text):
+                return text
+
+        fn = make_batching_translate_fn(Owner().translate, max_chars=4000, wait=0.01)
+        assert fn.max_input_chars == 500 - len(PARA_BATCH_SEP)
+
+    def test_batch_texts_skips_a_doomed_merge(self):
+        from pdf2zh.v3.paragraph_batch import batch_translate_texts
+
+        calls = []
+
+        def fn(text):
+            calls.append(text)
+            return text
+
+        fn.max_input_chars = 40
+        out = batch_translate_texts(["a" * 30, "b" * 30], fn)
+        assert out == ["a" * 30, "b" * 30]
+        assert len(calls) == 2, calls  # 逐段，而不是一次必失败的合并 + 探针
+        assert all(len(c) <= 40 for c in calls)
+
+
+class TestNativeBatchPreference:
+    """有原生批量接口时，flusher 不再走“分隔符合并 + 还原校验”。"""
+
+    def _batch(self, n=2):
+        import threading
+
+        events = [threading.Event() for _ in range(n)]
+        boxes = [{} for _ in range(n)]
+        return (
+            [(f"t{i}", events[i], boxes[i]) for i in range(n)],
+            events,
+            boxes,
+        )
+
+    def test_native_batch_is_preferred(self):
+        from pdf2zh.v3.paragraph_batch import PARA_BATCH_SEP, _flush_batch
+
+        batch, events, boxes = self._batch(2)
+        calls = []
+
+        def inner(text):
+            calls.append(("joined", text))
+            return text
+
+        def native(texts):
+            calls.append(("native", list(texts)))
+            return [t.upper() for t in texts]
+
+        inner.translate_batch = native
+        _flush_batch(inner, batch, PARA_BATCH_SEP)
+
+        assert calls == [("native", ["t0", "t1"])]
+        assert [b["result"] for b in boxes] == ["T0", "T1"]
+        assert all(e.is_set() for e in events)
+
+    def test_native_failure_falls_back_to_separator(self):
+        from pdf2zh.v3.paragraph_batch import PARA_BATCH_SEP, _flush_batch
+
+        batch, events, boxes = self._batch(2)
+        calls = []
+
+        def inner(text):
+            calls.append(text)
+            return PARA_BATCH_SEP.join(p.upper() for p in text.split(PARA_BATCH_SEP))
+
+        def native(texts):
+            raise RuntimeError("native down")
+
+        inner.translate_batch = native
+        _flush_batch(inner, batch, PARA_BATCH_SEP)
+
+        assert len(calls) == 1 and PARA_BATCH_SEP in calls[0]
+        assert [b["result"] for b in boxes] == ["T0", "T1"]
+        assert all(e.is_set() for e in events)

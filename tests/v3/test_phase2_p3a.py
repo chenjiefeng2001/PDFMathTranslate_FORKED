@@ -69,6 +69,28 @@ class TestLLMProvider(unittest.TestCase):
         p = OpenAIProvider(api_key="test")
         self.assertEqual(p._default_model, "gpt-4o")
 
+    def test_callable_provider_bridges_a_real_engine(self):
+        """V4 运行时必须能用真实引擎，而不是退回 Mock 占位文本。"""
+        from pdf2zh.v3.translator import CallableLLMProvider
+
+        seen = []
+
+        def fake_engine(text):
+            seen.append(text)
+            return "译文"
+
+        p = CallableLLMProvider(fake_engine, provider_name="google")
+        resp = p.complete(
+            [
+                {"role": "system", "content": "SYS"},
+                {"role": "user", "content": "hello"},
+            ],
+            model="m",
+        )
+        self.assertEqual(resp.text, "译文")
+        self.assertEqual(resp.provider, "google")
+        self.assertEqual(seen, ["SYS\n\nhello"])
+
     def test_abstract_provider_is_abc(self):
         from pdf2zh.v3.translator import LLMProvider
         from abc import ABC

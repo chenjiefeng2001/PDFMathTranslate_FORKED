@@ -33,7 +33,7 @@ from pdfminer.pdfparser import PDFParser
 from pymupdf import Document, Font
 
 from pdf2zh.converter import TranslateConverter
-from pdf2zh.translator import build_translator
+from pdf2zh.translator import get_shared_translator as build_translator
 from pdf2zh.doclayout import OnnxModel
 from pdf2zh.pdfinterp import PDFPageInterpreterEx
 from pdf2zh.font_resolver import FontResolver
@@ -2127,13 +2127,23 @@ def _translate_parallel(
         if target_pages is not None
         else list(range(doc_zh.page_count))
     )
-    chunk_size = max(1, len(valid_pages) // workers)
-    chunks = [
-        valid_pages[i : i + chunk_size] for i in range(0, len(valid_pages), chunk_size)
-    ]
+    # 自适应分块（见 pdf2zh.parallel.chunking）：旧实现恰好 workers 个块，
+    # 负载不均且单块失败要重跑整块；新策略按目标块大小切分，小文档仍用满并发。
+    from pdf2zh.parallel.chunking import chunk_pages as _chunk_pages
 
-    # Snapshot fp bytes once (pickle-safe bytestring)
+    chunks = _chunk_pages(valid_pages, workers)
+
+    # Snapshot fp bytes once (pickle-safe bytestring)。并行块改为共享同一个
+    # 临时文件（fp_path）：否则整份 PDF 会随每个 chunk 各 pickle 一次进管道。
     fp_bytes = fp.getvalue()
+    import tempfile
+
+    _fp_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".pdf")
+    try:
+        _fp_tmp.write(fp_bytes)
+        fp_path = _fp_tmp.name
+    finally:
+        _fp_tmp.close()
 
     # Extract only pickle-safe scalar parameters from locals_dict
     # 与 translate_stream 顶部归一化保持一致，避免 worker 内 TranslateConverter
@@ -2214,7 +2224,8 @@ def _translate_parallel(
     chunk_tasks = [
         ChunkTask(
             chunk_pages=tuple(chk),
-            fp_bytes=fp_bytes,
+            # 共享文件路径优先；fp_bytes 留给串行补跑与旧契约。
+            fp_path=fp_path,
             page_xref_map=page_xref_map,
             cancel_event=_shared_cancel,
             **scalar_args,
@@ -2239,25 +2250,33 @@ def _translate_parallel(
         )
         shared_pool = None
 
-    if shared_pool is not None:
+    try:
+        if shared_pool is not None:
 
-        def _shared_pool_factory(_mw, _initializer, _initargs):  # noqa: ANN001
-            return shared_pool.get()
+            def _shared_pool_factory(_mw, _initializer, _initargs):  # noqa: ANN001
+                return shared_pool.get()
 
-        obj_patch, obs_bundles, serial_indices = coordinator.run(
-            chunk_tasks,
-            progress_cb=progress_cb,
-            executor_factory=_shared_pool_factory,
-            reuse_executor=True,
-            pool_owner=shared_pool,
-        )
-    else:
-        obj_patch, obs_bundles, serial_indices = coordinator.run(
-            chunk_tasks,
-            progress_cb=progress_cb,
-            initializer=_init_worker_process,
-            initargs=(get_backend(),),
-        )
+            obj_patch, obs_bundles, serial_indices = coordinator.run(
+                chunk_tasks,
+                progress_cb=progress_cb,
+                executor_factory=_shared_pool_factory,
+                reuse_executor=True,
+                pool_owner=shared_pool,
+            )
+        else:
+            obj_patch, obs_bundles, serial_indices = coordinator.run(
+                chunk_tasks,
+                progress_cb=progress_cb,
+                initializer=_init_worker_process,
+                initargs=(get_backend(),),
+            )
+    finally:
+        # 并行块全部结束（或整体异常）：worker 已不再需要共享源文件。
+        # 串行补跑用的是内存里的 fp_bytes，不依赖该文件。
+        try:
+            os.remove(fp_path)
+        except OSError:
+            pass
 
     # 增量降级：只有失败 chunk 走串行补跑，绝不整文档重跑（V3 §5.4）
     try:

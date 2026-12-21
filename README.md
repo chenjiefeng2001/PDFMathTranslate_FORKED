@@ -368,6 +368,9 @@ Long-running tasks are guarded by several self-healing mechanisms; all knobs are
 | `PDF2ZH_LAYOUT_PREFETCH` | `1` | Experimental pipeline window for the fused layout stage (pages processed ahead by worker threads, results still yielded in page order). Default is serial — measured A/B showed no stable win since inference saturates the device anyway. Values >1 are for experimentation only; inference calls stay serialized by an internal lock that also prevents concurrent-task blocking and cuDNN crashes from parallel ONNX sessions. |
 | `PDF2ZH_PARALLEL_WORKERS` / `PDF2ZH_NO_PARALLEL` / `PDF2ZH_PARALLEL` | — | Env-var equivalents of `--parallel-workers` / `--no-parallel`. |
 | `PDF2ZH_PROXY` | — | Env-var equivalent of `--proxy`. |
+| `PDF2ZH_RATE_CROSS_PROCESS` | `1` | Per-engine request throttle shared across processes (file-lock based), so parallel page workers cannot multiply the effective RPM. `0` falls back to the in-process limiter. |
+| `PDF2ZH_FALLBACK_ENGINES` | — | Comma/pipe-separated fallback engines (`bing,deepl`). When the primary engine fails (rate limit, network, 5xx, bad key), the next one is used and the failed engine cools down for 60s. Also settable via the `fallback_engines` config key. |
+| `PDF2ZH_CACHE_MAX_ROWS` | `200000` | Automatic translation-cache retention: oldest rows are dropped once the cache exceeds this many rows (`0` disables it). The check runs every 256 writes using `max(id)`, so it never scans the table on the hot path. |
 | `PDF2ZH_MAX_FILE_SIZE` | — | Env-var equivalent of `--max-file-size` (MB). |
 | `HF_ENDPOINT` | — | HuggingFace mirror for model downloads (e.g. `https://hf-mirror.com`). |
 

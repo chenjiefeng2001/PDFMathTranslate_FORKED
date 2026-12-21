@@ -18,7 +18,29 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      "/api": "http://127.0.0.1:11009",
+      "/api": {
+        target: "http://127.0.0.1:11009",
+        // 后端没起时 Vite 默认回 502 + 空 text/plain，前端只剩「→ 502」，
+        // 看不出是 API 进程不在。给出 JSON detail 供前端与排障日志使用。
+        configure: (proxy) => {
+          proxy.on("error", (err, _req, res) => {
+            if (!("writeHead" in res) || res.headersSent || res.writableEnded) {
+              return;
+            }
+            const code = (err as NodeJS.ErrnoException).code ?? err.message;
+            res.writeHead(502, {
+              "Content-Type": "application/json; charset=utf-8",
+            });
+            res.end(
+              JSON.stringify({
+                detail:
+                  "Backend API is not reachable at http://127.0.0.1:11009 " +
+                  `(${code}). Start it with: pdf2zh --api --port 11009`,
+              }),
+            );
+          });
+        },
+      },
     },
   },
 });

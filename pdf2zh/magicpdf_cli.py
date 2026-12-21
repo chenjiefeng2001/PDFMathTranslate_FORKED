@@ -1426,6 +1426,26 @@ def run_magicpdf_main(
                         translation_changed += 1
                 return out
 
+            # 让批量打包层知道该引擎的单请求上限（Bing 1000 等），
+            # 避免合并请求超限后被截断、分隔符还原失败。
+            translate_with_tracking.max_input_chars = getattr(
+                translator, "max_input_chars", 0
+            )
+
+            def translate_batch_with_tracking(values):
+                """原生批量入口：一次请求多段，计数语义与逐条一致。"""
+                nonlocal translation_ok, translation_changed
+                texts = list(values)
+                results = translator.translate_batch(texts)
+                with _track_lock:
+                    for value, out in zip(texts, results):
+                        translation_ok += 1
+                        if (out or "").strip() != (value or "").strip():
+                            translation_changed += 1
+                return results
+
+            translate_with_tracking.translate_batch = translate_batch_with_tracking
+
             stats = translate_document(
                 doc,
                 translate_with_tracking,
@@ -1433,6 +1453,23 @@ def run_magicpdf_main(
                 # 7P1：此前 ``--thread`` 在本路径被完全忽略 —— 实测有效并发
                 # 1.07x（doc/7p0_real_load_report.md §4），585 块跑了 5280s。
                 thread=getattr(parsed_args, "thread", 0) or 0,
+                cache_get=lambda t: translator.cache.get(t),
+                cache_set=lambda t, r, variant="": translator.cache.set(t, r),
+            )
+            # 批量翻译（动态攒批/缓存命中）下，按块级元数据重新计数，避免
+            # joined 请求只计一次导致 identity-only 误判。
+            try:
+                translation_ok = int(
+                    (stats or {}).get("translated", translation_ok) or 0
+                )
+            except Exception:  # noqa: BLE001
+                pass
+            translation_changed = sum(
+                1
+                for page in getattr(doc, "pages", []) or []
+                for b in getattr(page, "blocks", []) or []
+                if not (getattr(b, "metadata", {}) or {}).get("translated_same", True)
+                and (getattr(b, "text", "") or "").strip()
             )
             identity_only = translation_ok > 0 and translation_changed == 0
             if identity_only:

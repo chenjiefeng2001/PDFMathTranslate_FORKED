@@ -359,7 +359,12 @@ class TranslationWorkflow:
         return self._results
 
     def _fallback_translate(self, text: str, route: TranslationRoute) -> str:
-        """Simple mock translation for testing."""
+        """Test-only placeholder translation.
+
+        Production must pass ``translate_fn`` (或挂载 Translator)：服务层
+        ``_execute_v4`` 已注入真实引擎。保留占位是为了让纯逻辑单测不必起
+        网络/模型。
+        """
         return f"[{route.model}] {text[:200]}"
 
     def review(self) -> List[str]:
@@ -582,7 +587,14 @@ def discover_legacy_engines():
         mod = importlib.import_module("pdf2zh.translator")
         for attr in dir(mod):
             cls = getattr(mod, attr)
-            if isinstance(cls, type) and hasattr(cls, "name") and cls.name:
+            if (
+                isinstance(cls, type)
+                and hasattr(cls, "name")
+                and cls.name
+                # BaseTranslator 也有 name="base"，但它不是可实例化的引擎：
+                # 收进来会让 -s base 通过注册表校验后在 do_translate 才炸。
+                and cls is not mod.BaseTranslator
+            ):
                 _ENGINE_CACHE[cls.name.lower()] = cls
         import logging
 

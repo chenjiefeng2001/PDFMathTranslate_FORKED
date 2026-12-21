@@ -219,6 +219,23 @@ def result_zip_download_name(state: "TaskState") -> str:
 _ENGINE_COOLDOWN_SECONDS = 60.0
 
 
+def _unwrap_retry_error(exc: Any) -> Any:
+    """Return tenacity's underlying exception, if this is a ``RetryError``.
+
+    ``str(RetryError)`` only renders the future (``RetryError[<Future ...
+    raised HTTPError>]``), so the embedded 429/CAPTCHA message never reaches
+    the message-based cooldown heuristic.
+    """
+    last_attempt = getattr(exc, "last_attempt", None)
+    if last_attempt is None:
+        return exc
+    try:
+        inner = last_attempt.exception()
+    except Exception:  # noqa: BLE001 -- heuristic must never raise
+        return exc
+    return inner if inner is not None else exc
+
+
 def _is_rate_limited_error(exc: Any) -> bool:
     """Heuristic: is this a translation-service rate-limit / CAPTCHA failure?
 
@@ -228,12 +245,13 @@ def _is_rate_limited_error(exc: Any) -> bool:
     next-kernel and the legacy adapter error paths are covered without
     importing their internals.
     """
-    text = str(exc)
+    text = str(_unwrap_retry_error(exc))
     lowered = text.lower()
     return (
         "rate-limited" in lowered
         or "rate limited" in lowered
         or "captcha" in lowered
+        or "too many requests" in lowered
         or "http 429" in lowered
     )
 
@@ -1721,6 +1739,14 @@ class RuntimeService:
             # 取消三条路径都会留下临时目录 —— 而修复只对确实损坏的源触发，
             # 漏回收就是每次任务白留一个目录。
             self._release_repaired_sources(request)
+            # 缓存写入是攒批提交的：任务结束前落盘，避免最后不足一批的
+            # 译文在长驻 sidecar 里一直悬着（进程不退出，atexit 不会触发）。
+            try:
+                from pdf2zh.cache import flush_translation_cache
+
+                flush_translation_cache()
+            except Exception:  # noqa: BLE001 -- 缓存落盘失败不影响任务
+                pass
             # V3-5：任务已落终态（COMPLETED/CANCELLED/FAILED，含单/批量/v4 全路径）——
             # 此后无活动任务。GUI cancel_only 模式下“下一次 Ctrl+C 即关闭应用”
             # （翻译运行中的第一次 Ctrl+C 只取消任务、不退出；任务结束后空闲态
@@ -2632,11 +2658,34 @@ class RuntimeService:
         quality_scores = {}
         diag_report: Optional[Dict[str, Any]] = None
 
+        # V4 翻译运行时自身只会用 MockLLMProvider 占位。这里把用户选中的
+        # 真实引擎接进去：否则「开启 V4 引擎」会把 "[gpt-4o] 原文" 当成译文
+        # 写进文档并标记成功（审计发现的假译文路径）。
+        from pdf2zh.translator import build_translator
+        from pdf2zh.v3.translator import CallableLLMProvider
+
+        _extra = request.extra_config or {}
+        v4_engine = build_translator(
+            request.engine,
+            request.source_lang,
+            request.target_lang,
+            envs=dict(_extra.get("envs") or {}),
+            prompt=_extra.get("prompt"),
+            ignore_cache=request.ignore_cache,
+        )
+
+        def _v4_translate(_node_id: str, text: str) -> str:
+            return v4_engine.translate(text)
+
         self._emit_event(task_id, TaskStage.PARSING.value, 10.0, "Parsing PDF...")
         rt = RuntimeFacade(
             config={
                 "lang_in": request.source_lang,
                 "lang_out": request.target_lang,
+                "llm_provider": CallableLLMProvider(
+                    v4_engine.translate, provider_name=request.engine
+                ),
+                "translate_fn": _v4_translate,
             }
         )
         rt.load(request.source_path)
@@ -2665,7 +2714,9 @@ class RuntimeService:
                 from pdf2zh.v3.planner import TranslationPlan
 
                 plan = TranslationPlan(node_ids=list(rt.plans.keys()))
-                translation_results = tr.execute(rt.graph, plan)
+                translation_results = tr.execute(
+                    rt.graph, plan, translate_fn=_v4_translate
+                )
                 failed_nodes = [
                     node_id
                     for node_id, result in translation_results.items()
@@ -4384,7 +4435,7 @@ class RuntimeService:
         stage: str,
         progress: float,
         message: str = "",
-        min_delta: float = 1.0,
+        min_delta: Optional[float] = None,
         detail: Optional[Dict[str, Any]] = None,
     ) -> None:
         """Emit a progress event that is throttled and monotonically non-decreasing.
@@ -4407,6 +4458,13 @@ class RuntimeService:
             TaskStage.FAILED.value,
             TaskStage.CANCELLED.value,
         )
+        # 批量任务总体进度被文件数稀释：默认 1% 阈值会让多文件场景长时间
+        # 无更新。按文件数自适应阈值，保证每个文件 1% 的进展都能刷新 UI，
+        # 单文件场景仍保持 1% 的原有节流语义。
+        if min_delta is None:
+            _batch = self._batch_ctx.get(task_id)
+            _total = getattr(_batch, "total_files", 1) or 1
+            min_delta = max(0.1, 1.0 / max(1, int(_total)))
         slot_task, slot_path = self._slot_active()
         if slot_task == task_id and slot_path and not terminal:
             # 并发批处理：按文件槽位把原始百分比记入 progress_map，总体进度
