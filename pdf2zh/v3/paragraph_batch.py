@@ -94,6 +94,37 @@ def _input_limit_of(fn) -> int:
         return 0
 
 
+def _native_batch_callable(inner):
+    """返回真正可用的原生批量函数；默认逐条实现不算原生批量。
+
+    ``BaseTranslator.translate_batch`` 默认只是 ``[self.translate(t) ...]``：
+    若把它当原生批量，批处理层会跳过分隔符合并，请求数不降反把并发调用
+    串行进单线程 flusher。引擎需显式声明 ``supports_native_batch = True``
+    （DeepL/Azure/Failover）。测试或外部适配器直接挂 ``.translate_batch``
+    且没有该标记时仍按原生批量处理（向后兼容）。
+    """
+    batch = getattr(inner, "translate_batch", None)
+    if not callable(batch):
+        return None
+    flag = getattr(inner, "supports_native_batch", None)
+    if flag is False:
+        return None
+    if flag is True:
+        return batch
+    owner = getattr(batch, "__self__", None)
+    if owner is not None:
+        try:
+            from pdf2zh.translator import BaseTranslator
+
+            if isinstance(owner, BaseTranslator) and not getattr(
+                owner, "supports_native_batch", False
+            ):
+                return None
+        except Exception:  # noqa: BLE001 -- 类型判断失败按可调用处理
+            pass
+    return batch
+
+
 def _translate_one(text: str, translate_fn) -> str:
     """单段翻译：空白原样返回，失败回落原文。"""
     if not (text or "").strip():
@@ -247,6 +278,22 @@ def batch_translate_paragraphs(
 #: 攒批窗口（秒）。只影响"并发请求正在到达"的场景；串行翻译不等待。
 _BATCH_WAIT = 0.025
 
+
+def _batch_wait() -> float:
+    """攒批窗口：``PDF2ZH_PARAGRAPH_BATCH_WAIT``（0–0.5s，默认 25ms）。
+
+    单请求占主导的引擎（LLM）可调小以减少固定等待；高并发匿名端点可调大
+    以提高合并率。上限 0.5s，避免把交互式翻译拖慢。
+    """
+    raw = (os.environ.get("PDF2ZH_PARAGRAPH_BATCH_WAIT") or "").strip()
+    if not raw:
+        return _BATCH_WAIT
+    try:
+        return min(0.5, max(0.0, float(raw)))
+    except ValueError:
+        return _BATCH_WAIT
+
+
 #: flush 线程的空闲退出时间（秒）。见 ``make_batching_translate_fn`` 里的说明：
 #: 每个包装器各起一个 flush 线程，不设空闲上限就会随任务数无界增长。
 _IDLE_EXIT = 300.0
@@ -271,10 +318,10 @@ def _flush_batch(inner, batch, sep, cache_set=None):
             ev.set()
         return
 
-    # 引擎若有原生批量接口（DeepL/Azure），优先用它：一次请求多段、
-    # 不依赖分隔符还原，也就没有“分隔符被改写 → 整批回退”的问题。
-    native_batch = getattr(inner, "translate_batch", None)
-    if callable(native_batch):
+    # 引擎若有真正实现原生批量接口（DeepL/Azure），优先用它：一次请求
+    # 多段、不依赖分隔符还原。BaseTranslator 默认逐条实现不算原生批量。
+    native_batch = _native_batch_callable(inner)
+    if native_batch is not None:
         try:
             results = native_batch([t for t, _ev, _box in batch])
             if len(results) == len(batch):
@@ -322,7 +369,7 @@ def _flush_batch(inner, batch, sep, cache_set=None):
 def make_batching_translate_fn(
     inner,
     max_chars: int = 4000,
-    wait: float = _BATCH_WAIT,
+    wait: Optional[float] = None,
     enabled: bool = True,
     cache_get: Optional[Callable[[str], Optional[str]]] = None,
     cache_set: Optional[Callable[[str, str, str], None]] = None,
@@ -349,6 +396,8 @@ def make_batching_translate_fn(
     所以这里不必区分"独孤请求"，只管把积压攒大。
     """
     sep = PARA_BATCH_SEP
+    if wait is None:
+        wait = _batch_wait()
     q: "queue.Queue" = queue.Queue()
     spawn_lock = threading.Lock()
     # 引擎能力：合并文本不得超过单请求上限（含分隔符），否则必被截断/切分，

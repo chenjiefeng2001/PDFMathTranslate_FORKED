@@ -6,6 +6,7 @@
 import {
   Alert,
   Button,
+  Checkbox,
   Divider,
   Drawer,
   Input,
@@ -53,11 +54,14 @@ import {
   getCacheStats,
   pruneCache,
   clearCache,
+  startCacheMigration,
+  getCacheMigrationStatus,
   type DoclayoutModelStatus,
   type GpuProviderStatus,
   type EngineEnvStatus,
   type EngineTestResult,
   type CacheStats,
+  type CacheMigrationStatus,
 } from "../api/endpoints";
 import type { EngineInfo, GlossaryInfo } from "../api/types";
 import {
@@ -1155,7 +1159,9 @@ function CacheSection({ active }: { active: boolean }) {
   const { t } = useTranslation();
   const [stats, setStats] = useState<CacheStats | null>(null);
   const [maxRows, setMaxRows] = useState("200000");
+  const [vacuum, setVacuum] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [migration, setMigration] = useState<CacheMigrationStatus | null>(null);
 
   async function refresh() {
     try {
@@ -1169,6 +1175,38 @@ function CacheSection({ active }: { active: boolean }) {
     if (active) void refresh();
   }, [active]);
 
+  // 迁移是后台任务：运行期间每 2s 拉一次进度，结束后刷新统计。
+  useEffect(() => {
+    if (!migration?.running) return;
+    const timer = window.setInterval(() => {
+      void (async () => {
+        try {
+          const status = await getCacheMigrationStatus();
+          setMigration(status);
+          if (!status.running) void refresh();
+        } catch {
+          /* 服务未就绪：下一轮再试 */
+        }
+      })();
+    }, 2000);
+    return () => window.clearInterval(timer);
+  }, [migration?.running]);
+
+  async function migrate() {
+    setBusy(true);
+    try {
+      const res = await startCacheMigration();
+      if (!res.started) {
+        void message.info(t("ui.settings_cache_migrate_running"));
+      }
+      setMigration(await getCacheMigrationStatus());
+    } catch (err) {
+      void message.error(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
   async function prune() {
     const rows = Number(maxRows);
     if (!Number.isInteger(rows) || rows < 0) {
@@ -1177,7 +1215,7 @@ function CacheSection({ active }: { active: boolean }) {
     }
     setBusy(true);
     try {
-      const res = await pruneCache(rows);
+      const res = await pruneCache(rows, vacuum);
       void message.success(t("ui.settings_cache_pruned", { n: res.deleted }));
       setStats(res.after);
     } catch (err) {
@@ -1206,6 +1244,7 @@ function CacheSection({ active }: { active: boolean }) {
         {stats
           ? t("ui.settings_cache_stats", {
               rows: stats.rows ?? "?",
+              legacy: stats.legacy_rows_estimate ?? "?",
               mb: stats.size_mb,
             })
           : t("ui.settings_cache_loading")}
@@ -1226,6 +1265,30 @@ function CacheSection({ active }: { active: boolean }) {
           {t("ui.settings_cache_prune")}
         </Button>
       </Space.Compact>
+      <Checkbox checked={vacuum} onChange={(e) => setVacuum(e.target.checked)}>
+        <Typography.Text style={{ fontSize: 12 }}>
+          {t("ui.settings_cache_vacuum")}
+        </Typography.Text>
+      </Checkbox>
+      <Space size={8} wrap>
+        <Button
+          size="small"
+          loading={busy || Boolean(migration?.running)}
+          onClick={() => void migrate()}
+        >
+          {t("ui.settings_cache_migrate")}
+        </Button>
+        {migration && (
+          <Typography.Text
+            type={migration.error ? "danger" : "secondary"}
+            style={{ fontSize: 12 }}
+          >
+            {migration.running
+              ? t("ui.settings_cache_migrate_progress", { n: migration.copied })
+              : migration.error || t("ui.settings_cache_migrate_done", { n: migration.copied })}
+          </Typography.Text>
+        )}
+      </Space>
       <Button danger size="small" loading={busy} onClick={() => void clear()}>
         {t("ui.settings_cache_clear")}
       </Button>

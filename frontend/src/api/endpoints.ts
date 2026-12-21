@@ -222,6 +222,8 @@ export function getEngineMetrics(engineName: string): Promise<EngineMetrics> {
 export interface CacheStats {
   db_path: string;
   rows: number | null;
+  /** 旧库（v1）行数上界估计（max(id)，O(1)）。 */
+  legacy_rows_estimate: number | null;
   size_bytes: number;
   size_mb: number;
   memo_entries: number;
@@ -229,9 +231,20 @@ export interface CacheStats {
 
 export interface CacheMaintenanceResult {
   deleted: number;
+  deleted_v2?: number;
+  deleted_legacy?: number;
   before: CacheStats;
   after: CacheStats;
   vacuum?: boolean;
+}
+
+export interface CacheMigrationStatus {
+  running: boolean;
+  done: boolean;
+  error: string;
+  copied: number;
+  scanned: number;
+  last_id: number;
 }
 
 export function getCacheStats(): Promise<CacheStats> {
@@ -242,13 +255,27 @@ export function getCacheStats(): Promise<CacheStats> {
 export function pruneCache(
   maxRows: number,
   vacuum = false,
+  includeLegacy = true,
 ): Promise<CacheMaintenanceResult> {
-  return api().request("POST", "/api/cache/prune", { max_rows: maxRows, vacuum });
+  return api().request("POST", "/api/cache/prune", {
+    max_rows: maxRows,
+    vacuum,
+    include_legacy: includeLegacy,
+  });
 }
 
 /** 清空翻译缓存（不删除已生成的 PDF）。 */
 export function clearCache(): Promise<CacheMaintenanceResult> {
   return api().request("DELETE", "/api/cache");
+}
+
+/** 后台把旧库迁移到哈希主键表（幂等，不删除旧库）。 */
+export function startCacheMigration(batch = 2000): Promise<{ started: boolean; reason?: string }> {
+  return api().request("POST", "/api/cache/migrate", { batch });
+}
+
+export function getCacheMigrationStatus(): Promise<CacheMigrationStatus> {
+  return api().get("/api/cache/migrate");
 }
 
 /* ── 翻译节流设置（设置抽屉） ──────────────────────────────────────── */

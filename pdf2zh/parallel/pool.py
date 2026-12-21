@@ -20,9 +20,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import threading
+import time
 from concurrent.futures import ProcessPoolExecutor
 from typing import Optional
 
@@ -32,6 +34,19 @@ logger = logging.getLogger(__name__)
 
 #: 启用开关（8.2.1）。服务层/批量任务设置 ``PDF2ZH_WARM_POOL=1`` 生效。
 _ENV_ENABLE = "PDF2ZH_WARM_POOL"
+#: 空闲回收（秒）：0 = 不回收（默认，保持旧行为）。暖池常驻会占住
+#: worker 进程的模型内存；长时间没有任务时应可配置释放。
+_ENV_IDLE = "PDF2ZH_WARM_POOL_IDLE"
+
+
+def warm_pool_idle_seconds() -> float:
+    raw = (os.environ.get(_ENV_IDLE) or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        return 0.0
 
 
 class SharedProcessPool:
@@ -43,11 +58,15 @@ class SharedProcessPool:
         self._max_workers = max(2, int(max_workers))
         self._backend = backend
         self._broken = False
+        #: 正在使用池的任务数（lease）。只在 0 时才允许空闲回收。
+        self._active = 0
+        self._last_used = time.monotonic()
 
     # ── 生命周期 ─────────────────────────────────────────────────────────
     def get(self) -> ProcessPoolExecutor:
         """返回可用池；缺失/broken 时重建。worker 已在建池时经 initializer 初始化。"""
         with self._lock:
+            self._last_used = time.monotonic()
             if self._executor is None or self._broken:
                 if self._executor is not None:
                     try:
@@ -66,6 +85,38 @@ class SharedProcessPool:
                     self._backend,
                 )
             return self._executor
+
+    @contextlib.contextmanager
+    def lease(self):
+        """占用池直到 with 结束（空闲回收只在无占用时发生）。"""
+        with self._lock:
+            self._active += 1
+            self._last_used = time.monotonic()
+        try:
+            yield self.get()
+        finally:
+            with self._lock:
+                self._active = max(0, self._active - 1)
+                self._last_used = time.monotonic()
+
+    def maybe_reap(self, idle_seconds: float) -> bool:
+        """空闲超过 ``idle_seconds`` 且有界无占用时关闭池；返回是否关闭。"""
+        if idle_seconds <= 0:
+            return False
+        with self._lock:
+            if self._active > 0 or self._executor is None:
+                return False
+            if time.monotonic() - self._last_used < idle_seconds:
+                return False
+            executor = self._executor
+            self._executor = None
+            self._broken = False
+        try:
+            executor.shutdown(wait=False, cancel_futures=True)
+        except Exception:  # noqa: BLE001 -- 回收失败不阻塞后续重建
+            logger.debug("Warm pool idle shutdown failed", exc_info=True)
+        logger.info("Warm pool released after %.0fs idle", idle_seconds)
+        return True
 
     def mark_broken(self) -> None:
         """标记池失效（worker 被硬杀/崩溃后），下次 ``get()`` 重建。幂等。"""
@@ -90,6 +141,31 @@ class SharedProcessPool:
 #: 模块级共享池（进程内唯一）。
 _shared_pool: Optional[SharedProcessPool] = None
 _shared_pool_lock = threading.Lock()
+_sweeper_started = False
+
+
+def _ensure_idle_sweeper() -> None:
+    """空闲回收线程（仅当配置了 ``PDF2ZH_WARM_POOL_IDLE`` 时启动）。"""
+    global _sweeper_started
+    if _sweeper_started or warm_pool_idle_seconds() <= 0:
+        return
+    _sweeper_started = True
+
+    def _loop() -> None:
+        while True:
+            time.sleep(30.0)
+            ttl = warm_pool_idle_seconds()
+            if ttl <= 0:
+                continue
+            with _shared_pool_lock:
+                pool = _shared_pool
+            if pool is not None:
+                try:
+                    pool.maybe_reap(ttl)
+                except Exception:  # noqa: BLE001 -- 回收失败不影响任务
+                    logger.debug("Warm pool idle sweep failed", exc_info=True)
+
+    threading.Thread(target=_loop, name="warm-pool-sweeper", daemon=True).start()
 
 
 def warm_pool_enabled() -> bool:
@@ -117,7 +193,9 @@ def get_shared_pool(
         elif _shared_pool._backend != backend or _shared_pool._max_workers < wanted:
             _shared_pool.shutdown()
             _shared_pool = SharedProcessPool(max_workers=wanted, backend=backend)
-        return _shared_pool
+        pool = _shared_pool
+    _ensure_idle_sweeper()
+    return pool
 
 
 def shutdown_shared_pool() -> None:

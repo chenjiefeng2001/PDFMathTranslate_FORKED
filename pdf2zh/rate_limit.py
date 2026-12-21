@@ -52,12 +52,24 @@ _MIN_FACTOR = 0.05
 _RECOVER_STEP = 1.01
 
 
+_DIR_CACHE: dict[str, str] = {}
+
+
 def rate_dir() -> str:
-    """状态目录（按需创建）。"""
-    directory = (os.environ.get("PDF2ZH_RATE_DIR") or "").strip() or os.path.join(
-        tempfile.gettempdir(), "pdf2zh_rate"
-    )
-    os.makedirs(directory, exist_ok=True)
+    """状态目录（按需创建；按环境变量值缓存，避免每次预约都 makedirs/stat）。"""
+    raw = (os.environ.get("PDF2ZH_RATE_DIR") or "").strip()
+    directory = raw or os.path.join(tempfile.gettempdir(), "pdf2zh_rate")
+    cached = _DIR_CACHE.get(directory)
+    if cached is not None and os.path.isdir(cached):
+        return cached
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError:
+        fallback = os.path.join(tempfile.gettempdir(), "pdf2zh_rate")
+        os.makedirs(fallback, exist_ok=True)
+        _DIR_CACHE[directory] = fallback
+        return fallback
+    _DIR_CACHE[directory] = directory
     return directory
 
 

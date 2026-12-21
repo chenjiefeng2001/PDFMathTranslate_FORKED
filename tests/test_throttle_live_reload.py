@@ -282,6 +282,9 @@ def test_setting_survives_a_restart(monkeypatch, throttle_env, tmp_path):
 
     import pdf2zh.config as config_mod
 
+    # 本用例验证的是「默认 home 路径」的持久化；conftest 为隔离真实配置
+    # 设置了 PDF2ZH_CONFIG_DIR，这里必须清掉才能命中被 patch 的 home。
+    monkeypatch.delenv("PDF2ZH_CONFIG_DIR", raising=False)
     real_home = _Path.home
     monkeypatch.setattr(_Path, "home", classmethod(lambda cls: tmp_path))
     monkeypatch.setattr(config_mod.ConfigManager, "_instance", None, raising=False)

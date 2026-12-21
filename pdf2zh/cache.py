@@ -8,7 +8,16 @@ import time
 import copy
 from collections import OrderedDict
 
-from peewee import Model, SqliteDatabase, AutoField, CharField, TextField, SQL, fn
+from peewee import (
+    Model,
+    SqliteDatabase,
+    AutoField,
+    CharField,
+    FloatField,
+    TextField,
+    SQL,
+    fn,
+)
 from typing import Optional
 
 # we don't init the database here
@@ -33,6 +42,41 @@ class _TranslationCache(Model):
                 )
             ON CONFLICT REPLACE
             """)]
+
+
+class _TranslationCacheV2(Model):
+    """哈希主键的翻译缓存（v2）。
+
+    与 v1 的区别：索引里存 64 字符的 SHA-256，而不是整段原文。v1 的唯一索引
+    随原文长度膨胀（实测 1.28 GB / 547k 行，查询 p99 15ms）；v2 的索引大小
+    与文本长度无关，且可与磁盘上的译文分离存放。
+
+    为什么保留 v1：老用户的库是 v1 格式，读穿（get 命中 v1 → 回填 v2）与
+    显式迁移都能无缝过渡；清空/裁剪接口同时覆盖两张表。
+    """
+
+    id = AutoField()
+    translate_engine = CharField(max_length=20)
+    translate_engine_params = TextField()
+    text_hash = CharField(max_length=64)
+    translation = TextField()
+    created_at = FloatField(default=0.0)
+
+    class Meta:
+        database = db
+        table_name = "_translationcache_v2"
+        constraints = [SQL("""
+            UNIQUE (
+                translate_engine,
+                translate_engine_params,
+                text_hash
+                )
+            ON CONFLICT REPLACE
+            """)]
+
+
+def _text_hash(text: str) -> str:
+    return hashlib.sha256((text or "").encode("utf-8", "replace")).hexdigest()
 
 
 class _FileCache(Model):
@@ -60,6 +104,35 @@ class _FileCache(Model):
 _WRITE_BATCH = 32
 _pending_lock = threading.Lock()
 _pending_writes: list[dict] = []
+
+# v1 留空状态探测：迁移/裁剪后旧表可能已空，后续 v2 miss 就不必再查一遍
+# legacy 全文索引（大库 p99 15ms 的来源）。None = 尚未探测，True = 空。
+_legacy_probe_lock = threading.Lock()
+_legacy_is_empty: Optional[bool] = None
+
+
+def _reset_legacy_probe(value: Optional[bool] = None) -> None:
+    """重置 v1 空表探测（测试隔离 / 换库 / 清空后）。"""
+    global _legacy_is_empty
+    with _legacy_probe_lock:
+        _legacy_is_empty = value
+
+
+def _legacy_has_rows() -> bool:
+    """旧库是否可能有行；空表判定后进程内短路，避免每次 v2 miss 双查。"""
+    global _legacy_is_empty
+    if _legacy_is_empty is not None:
+        return not _legacy_is_empty
+    with _legacy_probe_lock:
+        if _legacy_is_empty is None:
+            try:
+                _legacy_is_empty = (
+                    _TranslationCache.select(_TranslationCache.id).limit(1).scalar()
+                    is None
+                )
+            except Exception:  # noqa: BLE001 -- 探测失败按可能有行处理，不丢旧缓存
+                _legacy_is_empty = False
+    return not _legacy_is_empty
 
 
 def _enqueue_write(row: dict) -> None:
@@ -90,7 +163,7 @@ def flush_translation_cache() -> int:
             with db.atomic():
                 for row in rows:
                     try:
-                        _TranslationCache.create(**row)
+                        _TranslationCacheV2.create(**row)
                         written_round += 1
                     except Exception as exc:  # noqa: BLE001 -- 单条冲突不拖垮整批
                         last_err = exc
@@ -189,24 +262,36 @@ class TranslationCache:
     def get(self, original_text: str) -> Optional[str]:
         """查询缓存;SQLite busy(并行页 worker 写冲突)时退避重试一次。
 
+        查询顺序：进程内 LRU → v2（哈希主键）→ v1（旧库，命中后回填 v2）。
         失败降级为未命中(代价=同段文本重复翻译),绝不向翻译主流程抛异常。
-        先查进程内 LRU，命中时完全不碰 SQLite。
         """
         key = (self.translate_engine, self.translate_engine_params, original_text)
         memo = self._memo_get(key)
         if memo is not None:
             return memo
+        text_hash = _text_hash(original_text)
         last_err: Optional[Exception] = None
         for _attempt in (1, 2):
             try:
-                result = _TranslationCache.get_or_none(
+                result = _TranslationCacheV2.get_or_none(
                     translate_engine=self.translate_engine,
                     translate_engine_params=self.translate_engine_params,
-                    original_text=original_text,
+                    text_hash=text_hash,
                 )
                 if result is not None:
                     self._memo_put(key, result.translation)
                     return result.translation
+                # 读穿旧库：命中即回填 v2，旧库从此只减不增。
+                if _legacy_has_rows():
+                    legacy = _TranslationCache.get_or_none(
+                        translate_engine=self.translate_engine,
+                        translate_engine_params=self.translate_engine_params,
+                        original_text=original_text,
+                    )
+                    if legacy is not None:
+                        self._memo_put(key, legacy.translation)
+                        self._promote_to_v2(text_hash, legacy.translation)
+                        return legacy.translation
                 return None
             except Exception as e:
                 last_err = e
@@ -214,11 +299,24 @@ class TranslationCache:
         logger.warning("Error getting cache after retry: %s", last_err)
         return None
 
+    def _promote_to_v2(self, text_hash: str, translation: str) -> None:
+        """把 v1 命中的行回填 v2（尽力而为，失败不影响本次翻译）。"""
+        try:
+            _TranslationCacheV2.create(
+                translate_engine=self.translate_engine,
+                translate_engine_params=self.translate_engine_params,
+                text_hash=text_hash,
+                translation=translation,
+                created_at=time.time(),
+            )
+        except Exception:  # noqa: BLE001 -- 回填失败只是少一次优化
+            logger.debug("v1->v2 cache promotion failed", exc_info=True)
+
     def set(self, original_text: str, translation: str):
         """写入缓存：先进进程内 LRU 与待写队列，攒批提交（默认 32 条）。
 
-        失败由 :func:`flush_translation_cache` 统一重试一次并记 warning。
-        缓存丢失只会导致重译，绝不影响翻译产物。
+        只写 v2（哈希主键）；失败由 :func:`flush_translation_cache` 统一重试
+        一次并记 warning。缓存丢失只会导致重译，绝不影响翻译产物。
         """
         self._memo_put(
             (self.translate_engine, self.translate_engine_params, original_text),
@@ -228,8 +326,9 @@ class TranslationCache:
             {
                 "translate_engine": self.translate_engine,
                 "translate_engine_params": self.translate_engine_params,
-                "original_text": original_text,
+                "text_hash": _text_hash(original_text),
                 "translation": translation,
+                "created_at": time.time(),
             }
         )
 
@@ -396,7 +495,8 @@ def init_db(remove_exists=False):
             "synchronous": "normal",
         },
     )
-    db.create_tables([_TranslationCache, _FileCache], safe=True)
+    db.create_tables([_TranslationCache, _TranslationCacheV2, _FileCache], safe=True)
+    _reset_legacy_probe()
 
 
 def init_test_db():
@@ -410,16 +510,23 @@ def init_test_db():
             "busy_timeout": 1000,
         },
     )
-    test_db.bind([_TranslationCache, _FileCache], bind_refs=False, bind_backrefs=False)
+    test_db.bind(
+        [_TranslationCache, _TranslationCacheV2, _FileCache],
+        bind_refs=False,
+        bind_backrefs=False,
+    )
     test_db.connect()
-    test_db.create_tables([_TranslationCache, _FileCache], safe=True)
+    test_db.create_tables(
+        [_TranslationCache, _TranslationCacheV2, _FileCache], safe=True
+    )
     # 进程内 LRU 属于“上一个库”，换库后必须清空，否则读到已不存在库里的旧值。
     TranslationCache.clear_memo()
+    _reset_legacy_probe()
     return test_db
 
 
 def clean_test_db(test_db):
-    test_db.drop_tables([_TranslationCache, _FileCache])
+    test_db.drop_tables([_TranslationCache, _TranslationCacheV2, _FileCache])
     test_db.close()
     db_path = test_db.database
     if os.path.exists(db_path):
@@ -433,8 +540,13 @@ def clean_test_db(test_db):
     # 还原全局绑定：peewee 的 bind 是改模型的 _meta.database，close 不会撤销。
     # 不还原的话，后续任何缓存读写都会打到这个已关闭/已删除的测试库
     # （表现为 peewee.OperationalError: no such table: _translationcache）。
-    db.bind([_TranslationCache, _FileCache], bind_refs=False, bind_backrefs=False)
+    db.bind(
+        [_TranslationCache, _TranslationCacheV2, _FileCache],
+        bind_refs=False,
+        bind_backrefs=False,
+    )
     TranslationCache.clear_memo()
+    _reset_legacy_probe()
 
 
 init_db()
@@ -474,12 +586,12 @@ def _maybe_enforce_retention() -> int:
     if max_rows <= 0:
         return 0
     try:
-        newest = _TranslationCache.select(fn.MAX(_TranslationCache.id)).scalar()
+        newest = _TranslationCacheV2.select(fn.MAX(_TranslationCacheV2.id)).scalar()
         if not newest or newest <= max_rows:
             return 0
         removed = (
-            _TranslationCache.delete()
-            .where(_TranslationCache.id <= newest - max_rows)
+            _TranslationCacheV2.delete()
+            .where(_TranslationCacheV2.id <= newest - max_rows)
             .execute()
         )
         if removed:
@@ -502,75 +614,175 @@ def _cache_db_path() -> str:
 
 
 def cache_stats() -> dict:
-    """缓存现状：行数、库大小、进程内 LRU 条目数（先落盘待写批次）。"""
+    """缓存现状：v2 行数、旧库行数估计、库大小、进程内 LRU 条目数。
+
+    旧库（v1）可能上百 MB / 数十万行，``COUNT(*)`` 在热路径上太慢：
+    用 ``max(id)`` 做 O(1) 的**上界估计**，字段名明确标 ``estimate``。
+    """
     flush_translation_cache()
     path = _cache_db_path()
     rows = None
     try:
-        rows = _TranslationCache.select().count()
+        rows = _TranslationCacheV2.select().count()
     except Exception as exc:  # noqa: BLE001 -- 统计失败不该让设置页报错
         logger.debug("cache stats failed: %s", exc)
+    legacy_estimate = None
+    try:
+        legacy_estimate = (
+            _TranslationCache.select(fn.MAX(_TranslationCache.id)).scalar() or 0
+        )
+        _reset_legacy_probe(bool(legacy_estimate == 0))
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("legacy cache stats failed: %s", exc)
     size = os.path.getsize(path) if os.path.exists(path) else 0
     return {
         "db_path": path,
         "rows": rows,
+        "legacy_rows_estimate": legacy_estimate,
         "size_bytes": size,
         "size_mb": round(size / 1048576, 1),
         "memo_entries": len(TranslationCache._memo),
     }
 
 
-def prune_translation_cache(max_rows: int = 200_000, vacuum: bool = False) -> dict:
+def prune_translation_cache(
+    max_rows: int = 200_000,
+    vacuum: bool = False,
+    include_legacy: bool = True,
+) -> dict:
     """只保留最新的 ``max_rows`` 行（按自增 id ≈ 插入顺序）。
 
-    ``vacuum=True`` 会执行 SQLite ``VACUUM`` 真正归还磁盘空间（大库耗时长，
-    默认关闭；仅裁剪也会复用空闲页，不再增长）。
+    ``include_legacy``（默认真）同时裁剪旧库：用户点“裁剪”通常就是要回收
+    那 1GB 的空间；想保留旧库做读穿时传 false。
+    ``vacuum=True`` 会执行 SQLite ``VACUUM`` 真正归还磁盘空间（大库耗时长）。
     """
     flush_translation_cache()
     before = cache_stats()
     max_rows = max(0, int(max_rows))
-    deleted = 0
+    deleted_v2 = 0
+    deleted_legacy = 0
     try:
-        total = _TranslationCache.select().count()
-        excess = total - max_rows
-        if excess > 0:
-            cutoff = (
-                _TranslationCache.select(_TranslationCache.id)
-                .order_by(_TranslationCache.id.desc())
-                .offset(max_rows)
-                .limit(1)
-                .scalar()
-            )
-            if cutoff is not None:
-                deleted = (
-                    _TranslationCache.delete()
-                    .where(_TranslationCache.id <= cutoff)
-                    .execute()
-                )
+        deleted_v2 = _trim_table(_TranslationCacheV2, max_rows)
+        if include_legacy:
+            deleted_legacy = _trim_table(_TranslationCache, max_rows)
         if vacuum:
             db.execute_sql("VACUUM")
     except Exception as exc:
         logger.warning("cache prune failed: %s", exc)
         raise
     TranslationCache.clear_memo()
+    _reset_legacy_probe()
     return {
-        "deleted": deleted,
+        "deleted": deleted_v2 + deleted_legacy,
+        "deleted_v2": deleted_v2,
+        "deleted_legacy": deleted_legacy,
         "vacuum": bool(vacuum),
         "before": before,
         "after": cache_stats(),
     }
 
 
+def _trim_table(model, max_rows: int) -> int:
+    """按 id 保留最新 ``max_rows`` 行，返回删除数（不做整表 COUNT）。"""
+    newest = model.select(fn.MAX(model.id)).scalar()
+    if not newest:
+        return 0
+    cutoff = (
+        model.select(model.id)
+        .order_by(model.id.desc())
+        .offset(max_rows)
+        .limit(1)
+        .scalar()
+    )
+    if cutoff is None:
+        return 0
+    return model.delete().where(model.id <= cutoff).execute()
+
+
 def clear_translation_cache() -> dict:
-    """清空翻译缓存（含文件级 hash 缓存记录；不删除已生成的 PDF）。"""
+    """清空翻译缓存（v2 + 旧库 + 文件级 hash 记录；不删除已生成的 PDF）。"""
     flush_translation_cache()
     before = cache_stats()
     deleted = 0
     try:
-        deleted = _TranslationCache.delete().execute()
+        deleted += _TranslationCacheV2.delete().execute()
+        deleted += _TranslationCache.delete().execute()
         _FileCache.delete().execute()
     except Exception as exc:
         logger.warning("cache clear failed: %s", exc)
         raise
     TranslationCache.clear_memo()
+    _reset_legacy_probe(True)
     return {"deleted": deleted, "before": before, "after": cache_stats()}
+
+
+def migrate_legacy_cache(
+    batch: int = 2000,
+    max_batches: Optional[int] = None,
+    progress=None,
+    start_id: int = 0,
+) -> dict:
+    """把旧库（v1）的行按批搬进 v2（哈希主键）。
+
+    不删除旧库：迁移可随时中断、重跑（``ON CONFLICT IGNORE`` 幂等），用户确认
+    无误后再清空/裁剪。返回 ``{scanned, copied, last_id, done}``。
+
+    ``start_id`` 从上次的 ``last_id`` 续跑（API 把进度持久化到缓存目录）；
+    ``progress(copied, last_id)`` 可选，用于 API 后台任务汇报进度。
+    """
+    batch = max(1, int(batch))
+    cursor = max(0, int(start_id))
+    scanned = 0
+    copied = 0
+    batches = 0
+    done = True
+    while True:
+        rows = list(
+            _TranslationCache.select()
+            .where(_TranslationCache.id > cursor)
+            .order_by(_TranslationCache.id)
+            .limit(batch)
+        )
+        if not rows:
+            break
+        cursor = rows[-1].id
+        scanned += len(rows)
+        now = time.time()
+        tuples = [
+            (
+                row.translate_engine,
+                row.translate_engine_params,
+                _text_hash(row.original_text),
+                row.translation,
+                now,
+            )
+            for row in rows
+        ]
+        # 原生 executemany 比逐行 peewee create/execute 快一个量级：
+        # 迁移 547k 行旧库时这是分钟级与十几秒级的差别。INSERT OR IGNORE
+        # 与旧实现 ON CONFLICT IGNORE 语义等价，重跑幂等。
+        with db.atomic():
+            conn = db.connection()
+            conn.executemany(
+                "INSERT OR IGNORE INTO _translationcache_v2 "
+                "(translate_engine, translate_engine_params, text_hash, "
+                "translation, created_at) VALUES (?, ?, ?, ?, ?)",
+                tuples,
+            )
+        copied += len(tuples)
+        batches += 1
+        if progress is not None:
+            try:
+                progress(copied, cursor)
+            except Exception:  # noqa: BLE001 -- 进度回调失败不影响迁移
+                pass
+        if max_batches is not None and batches >= max(1, int(max_batches)):
+            done = False
+            break
+    logger.info(
+        "legacy cache migration: scanned=%d copied=%d last_id=%d",
+        scanned,
+        copied,
+        cursor,
+    )
+    return {"scanned": scanned, "copied": copied, "last_id": cursor, "done": done}

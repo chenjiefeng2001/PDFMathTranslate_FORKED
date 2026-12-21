@@ -100,6 +100,8 @@ dev = [
     "flake8",
     "pre-commit",
     "pytest",
+    # 可选：pytest -n auto 并行跑测试（需先保证临时目录/端口已按 worker 隔离）。
+    "pytest-xdist",
     "build",
     "bumpver>=2024.1130",
 ]

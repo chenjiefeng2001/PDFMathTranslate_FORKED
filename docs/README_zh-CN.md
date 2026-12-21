@@ -293,6 +293,17 @@ $env:HF_ENDPOINT = https://hf-mirror.com
 | `PDF2ZH_RATE_CROSS_PROCESS` | `1` | 每引擎请求限速跨进程共享（文件锁），并行页 worker 不再成倍放大实际 RPM；设 `0` 回退进程内限速。 |
 | `PDF2ZH_FALLBACK_ENGINES` | — | 逗号/竖线分隔的备用引擎（`bing,deepl`）。主引擎失败（限流/网络/5xx/凭据错误）时自动切换，失败引擎冷却 60s。也可用配置项 `fallback_engines`。 |
 | `PDF2ZH_CACHE_MAX_ROWS` | `200000` | 翻译缓存自动保留上限：超过后按 id 区间淘汰最旧行（`0` 关闭）。每 256 次写入才检查一次，热路径不扫描全表。 |
+| `PDF2ZH_CHUNK_PAGES` | `16` | 并行分块目标页数（至少保证每 worker 一块；`0` 回退旧版 `pages // workers`）。块更小可改善负载均衡与重试粒度。 |
+| `PDF2ZH_WORKER_SOURCE_CACHE_MB` | `64` | 每个 worker 缓存共享源 PDF 字节的上限（按单文件大小判定；`0` 关闭），避免同一 worker 每个 chunk 重读整份 PDF。 |
+| `PDF2ZH_WARM_POOL_IDLE` | `0` | 暖池空闲多少秒后释放（仅在没有任务持有时；`0` 表示一直保留）。长时间空闲的桌面端可借此归还 worker 的模型内存。 |
+| `PDF2ZH_PARAGRAPH_BATCH_WAIT` | `0.025` | 动态段落打包的攒批窗口（秒，最大 0.5）。高并发匿名端点可调大，LLM 这类对延迟敏感的引擎可调小。 |
+| `PDF2ZH_INFLIGHT_CROSS_PROCESS` | `0` | 跨并行 worker 进程合并相同的在途翻译（共享锁 + 结果文件）。Windows 实测每次未命中约 12ms，故默认关闭；网络/批量任务可设 `1` 开启。进程内合并始终开启。 |
+| `PDF2ZH_INFLIGHT_DIR` | 系统临时目录/pdf2zh_inflight | 跨进程翻译合并的共享状态目录。 |
+| `PDF2ZH_INFLIGHT_TIMEOUT` | `60` | 等待其它进程在途译文的最长秒数，超时后自行翻译。 |
+| `PDF2ZH_INFLIGHT_TTL` | `600` | 已发布的合并结果可复用的最长时间。 |
+| `PDF2ZH_CONFIG_DIR` | ~/.config/PDFMathTranslate | `config.json`（凭据、节流设置）所在目录。测试指向临时目录，绝不修改用户真实配置。 |
+| `PDF2ZH_ENDPOINT_HEALTH_DIR` | 系统临时目录/pdf2zh_endpoint_health | 端点熔断状态共享目录：API 主进程、并行 worker 与 next 内核共用，写入采用原子替换。 |
+| `PDF2ZH_METRICS_DIR` | 系统临时目录/pdf2zh_metrics | worker 结束 chunk 时将引擎指标快照写入该目录，API 的 `/api/engines/{name}/metrics` 汇总所有进程。 |
 | `PDF2ZH_MAX_FILE_SIZE` | — | 对应 `--max-file-size`（MB）的环境变量形式。 |
 | `PDF2ZH_BABELDOC_BACKEND` | 跟随 `--backend` | BabelDOC 内部 ONNX 推理（版面分析）的独立后端开关：`auto`/`cpu`/`cuda`/`dml`。默认 `auto` 保持 BabelDOC 原生 CPU 行为；设 `cuda`/`dml` 时即使 pdf2zh 主链路用 CPU 也可单独让 BabelDOC 走 GPU（需安装 `onnxruntime-gpu`/`onnxruntime-directml`）。 |
 | PDF2ZH_BABELDOC_SPLIT_LIST_ITEMS | 1 | BabelDOC 数字编号列表项（`1. XXX` / `2. XXX`…）段落拆分开关：默认 1 开启，把 doclayout 误并为单一段落的连续列表项拆成独立段落、逐项翻译排版；设 0/off 关闭并恢复 BabelDOC 原生行为。 |

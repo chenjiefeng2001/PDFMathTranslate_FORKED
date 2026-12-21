@@ -18,7 +18,42 @@ import zlib
 # 实测代价：测试套件曾直接读写用户真实缓存库（~/.cache/pdf2zh/cache.v1.db），
 # 缓存维护用例把它从 54 万行清到个位数。conftest 先于测试模块导入，
 # setdefault 是唯一可靠且不覆盖用户显式配置的时机。
-os.environ.setdefault("PDF2ZH_CACHE_DIR", tempfile.mkdtemp(prefix="pdf2zh-test-cache-"))
+#
+# xdist 例外：worker 进程由 controller 派生并**继承它的环境变量**，setdefault
+# 在 worker 里不会生效 → 所有 worker 共用同一个缓存库/配置文件（实测迁移续跑
+# 用例因此读到 0）。worker 必须显式改成自己的目录。
+_XDIST_WORKER = os.environ.get("PYTEST_XDIST_WORKER", "")
+
+
+def _test_state_dir(kind: str) -> str:
+    suffix = _XDIST_WORKER or "main"
+    return tempfile.mkdtemp(prefix=f"pdf2zh-test-{kind}-{suffix}-")
+
+
+if _XDIST_WORKER:
+    os.environ["PDF2ZH_CACHE_DIR"] = _test_state_dir("cache")
+    os.environ["PDF2ZH_CONFIG_DIR"] = _test_state_dir("config")
+    os.environ["PDF2ZH_ENDPOINT_HEALTH_DIR"] = _test_state_dir("endpoint-health")
+    os.environ["PDF2ZH_METRICS_DIR"] = _test_state_dir("metrics")
+    os.environ["PDF2ZH_RATE_DIR"] = _test_state_dir("rate")
+else:
+    os.environ.setdefault(
+        "PDF2ZH_CACHE_DIR", tempfile.mkdtemp(prefix="pdf2zh-test-cache-")
+    )
+    # 配置文件同样重定向：测试会写 translator 凭据/节流设置，旧行为直接改用户真实
+    # 的 ~/.config/PDFMathTranslate/config.json（已实测把 0.4s 节流固化进去）。
+    os.environ.setdefault(
+        "PDF2ZH_CONFIG_DIR", tempfile.mkdtemp(prefix="pdf2zh-test-config-")
+    )
+    # 跨进程端点健康/指标状态同样是模块级/磁盘状态：测试隔离到独立目录，
+    # 避免单个用例写入共享临时目录、互相影响。
+    os.environ.setdefault(
+        "PDF2ZH_ENDPOINT_HEALTH_DIR",
+        tempfile.mkdtemp(prefix="pdf2zh-test-endpoint-health-"),
+    )
+    os.environ.setdefault(
+        "PDF2ZH_METRICS_DIR", tempfile.mkdtemp(prefix="pdf2zh-test-metrics-")
+    )
 
 import pytest
 import pymupdf
@@ -236,6 +271,24 @@ def _short_lived_batch_flushers(monkeypatch):
 # 缓存写合并：跨用例隔离
 # --------------------------------------------------------------------------
 @pytest.fixture(autouse=True)
+def _isolated_cache_migration_state():
+    """删除缓存目录里的迁移进度文件，避免续跑状态串用例。"""
+    from pdf2zh.cache import _cache_db_path
+
+    path = os.path.join(os.path.dirname(_cache_db_path()), "cache_migrate.json")
+
+    def _clean():
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+    _clean()
+    yield
+    _clean()
+
+
+@pytest.fixture(autouse=True)
 def _flushed_translation_cache():
     """每个用例前后把攒批的缓存写入落盘。
 
@@ -243,10 +296,13 @@ def _flushed_translation_cache():
     用例的 flush 一起写掉（计数类断言因此变得顺序相关）。
     """
     from pdf2zh.cache import flush_translation_cache
+    from pdf2zh.cache import _reset_legacy_probe
 
     flush_translation_cache()
+    _reset_legacy_probe()
     yield
     flush_translation_cache()
+    _reset_legacy_probe()
 
 
 # --------------------------------------------------------------------------
@@ -296,6 +352,16 @@ def _isolated_shared_translators():
     _reset_shared_translators()
 
 
+@pytest.fixture(autouse=True)
+def _isolated_inflight_translations():
+    """每个用例前后清空同文本 single-flight 表（并发未命中合并）。"""
+    from pdf2zh.translator import _reset_inflight_translations
+
+    _reset_inflight_translations()
+    yield
+    _reset_inflight_translations()
+
+
 # --------------------------------------------------------------------------
 # 跨进程限速：测试默认关闭
 # --------------------------------------------------------------------------
@@ -307,6 +373,28 @@ def _in_process_throttle(monkeypatch):
     tests/test_cross_process_throttle.py 里显式打开。
     """
     monkeypatch.setenv("PDF2ZH_RATE_CROSS_PROCESS", "0")
+
+
+# --------------------------------------------------------------------------
+# 跨进程翻译合并：测试默认关闭
+# --------------------------------------------------------------------------
+@pytest.fixture(autouse=True)
+def _in_process_inflight(monkeypatch, tmp_path_factory):
+    """默认关闭跨进程 single-flight（文件锁 + 真实时钟）。
+
+    合并自己的用例显式打开并隔离目录；其余用例保持进程内语义，
+    避免每个缓存未命中都多一次文件锁开销与顺序相关等待。
+    """
+    from pdf2zh import inflight
+
+    monkeypatch.setenv("PDF2ZH_INFLIGHT_CROSS_PROCESS", "0")
+    monkeypatch.setenv(
+        "PDF2ZH_INFLIGHT_DIR",
+        str(tmp_path_factory.mktemp("inflight")),
+    )
+    inflight.reset()
+    yield
+    inflight.reset()
 
 
 # --------------------------------------------------------------------------

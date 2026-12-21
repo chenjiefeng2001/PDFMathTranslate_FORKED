@@ -4,6 +4,7 @@ import { create } from "zustand";
 import { api, ApiError } from "../api/client";
 import {
   getEngines,
+  getTask,
   listTasks,
   submitTask,
   controlTask,
@@ -208,8 +209,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             userCancelled.delete(taskId);
             log(`[${frame.data.status}]`);
             // 终态后拉一次全量（获取 result_files 等）
-            import("../api/endpoints")
-              .then(({ getTask }) => getTask(taskId))
+            void getTask(taskId)
               .then((full) =>
                 set({
                   tasks: { ...get().tasks, [taskId]: full },

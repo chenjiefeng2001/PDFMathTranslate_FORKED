@@ -2256,13 +2256,16 @@ def _translate_parallel(
             def _shared_pool_factory(_mw, _initializer, _initargs):  # noqa: ANN001
                 return shared_pool.get()
 
-            obj_patch, obs_bundles, serial_indices = coordinator.run(
-                chunk_tasks,
-                progress_cb=progress_cb,
-                executor_factory=_shared_pool_factory,
-                reuse_executor=True,
-                pool_owner=shared_pool,
-            )
+            # lease 覆盖整个并行阶段：空闲回收线程只在 active==0 时关池，
+            # 其他线程不会在任务进行中把 executor 关掉。
+            with shared_pool.lease():
+                obj_patch, obs_bundles, serial_indices = coordinator.run(
+                    chunk_tasks,
+                    progress_cb=progress_cb,
+                    executor_factory=_shared_pool_factory,
+                    reuse_executor=True,
+                    pool_owner=shared_pool,
+                )
         else:
             obj_patch, obs_bundles, serial_indices = coordinator.run(
                 chunk_tasks,

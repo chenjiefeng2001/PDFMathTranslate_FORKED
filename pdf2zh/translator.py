@@ -7,6 +7,7 @@ import random
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import unicodedata
@@ -30,9 +31,11 @@ from tenacity import wait_exponential
 
 from pdf2zh.cache import TranslationCache
 from pdf2zh.config import ConfigManager
+from pdf2zh import endpoint_health
 
 # TencentCloud SDK: lazy import to handle version incompatibility
 _tmt_available = False
+_tmt_batch_available = False
 try:
     from tencentcloud.common import credential as _tmt_credential
     from tencentcloud.tmt.v20180321.models import (
@@ -42,11 +45,23 @@ try:
     from tencentcloud.tmt.v20180321.tmt_client import TmtClient as _TmtClient
 
     _tmt_available = True
+    try:
+        from tencentcloud.tmt.v20180321.models import (
+            TextTranslateBatchRequest as _TextTranslateBatchRequest,
+            TextTranslateBatchResponse as _TextTranslateBatchResponse,
+        )
+
+        _tmt_batch_available = True
+    except ImportError:
+        _TextTranslateBatchRequest = None
+        _TextTranslateBatchResponse = None
 except ImportError:
     _tmt_credential = None
     _TextTranslateRequest = None
     _TextTranslateResponse = None
     _TmtClient = None
+    _TextTranslateBatchRequest = None
+    _TextTranslateBatchResponse = None
 
 # 并发翻译（thread=4+）与重试突发下，默认 10 连接的池会被打满导致
 # urllib3 每请求"丢弃重建"TCP+TLS 连接（Connection pool is full,
@@ -70,36 +85,29 @@ _GOOGLE_RATE_LIMIT_FAIL_FAST = 12
 # 每个段落白付一次失败请求。这里按端点记连续失败并指数冷却，成功后清零。
 _ENDPOINT_COOLDOWN_BASE = 30.0
 _ENDPOINT_COOLDOWN_MAX = 900.0
-_endpoint_health: Dict[str, Tuple[int, float]] = {}
-_endpoint_health_lock = threading.Lock()
 
 
 def _endpoint_available(key: str) -> bool:
-    with _endpoint_health_lock:
-        _failures, blocked_until = _endpoint_health.get(key, (0, 0.0))
-        return time.monotonic() >= blocked_until
+    """端点是否可尝试；状态与并行 worker 共享（见 endpoint_health）。"""
+    return endpoint_health.is_available(key)
 
 
 def _record_endpoint_failure(key: str) -> None:
-    with _endpoint_health_lock:
-        failures, _until = _endpoint_health.get(key, (0, 0.0))
-        failures += 1
-        cooldown = min(
-            _ENDPOINT_COOLDOWN_MAX, _ENDPOINT_COOLDOWN_BASE * (2 ** (failures - 1))
-        )
-        _endpoint_health[key] = (failures, time.monotonic() + cooldown)
+    failures, cooldown = endpoint_health.record_failure(
+        key,
+        base_cooldown=_ENDPOINT_COOLDOWN_BASE,
+        max_cooldown=_ENDPOINT_COOLDOWN_MAX,
+    )
     logger.debug("endpoint %s cooling down for %.0fs (#%d)", key, cooldown, failures)
 
 
 def _record_endpoint_success(key: str) -> None:
-    with _endpoint_health_lock:
-        _endpoint_health.pop(key, None)
+    endpoint_health.record_success(key)
 
 
 def _reset_endpoint_health() -> None:
     """清空端点健康表（测试隔离 / 用户手动重试）。"""
-    with _endpoint_health_lock:
-        _endpoint_health.clear()
+    endpoint_health.reset()
 
 
 class TranslationRateLimitError(RuntimeError):
@@ -482,6 +490,117 @@ def _is_rate_limited_error(exc: BaseException) -> bool:
 # === 引擎运行指标（进程内，供 /api/engines/{name}/metrics） ===
 _engine_metrics: Dict[str, Dict[str, Any]] = {}
 _engine_metrics_lock = threading.Lock()
+#: 共享指标文件的保留时间：陈旧 PID 文件（上一次 sidecar 运行）超过一天后
+#: 既不参与汇总也会被清理，避免历史计数永久叠加。
+_METRICS_MAX_AGE = 86400.0
+_last_metrics_cleanup = 0.0
+
+
+def _metrics_dir() -> str:
+    """跨进程指标目录（``PDF2ZH_METRICS_DIR`` 可覆盖，测试隔离用）。"""
+    raw = (os.environ.get("PDF2ZH_METRICS_DIR") or "").strip()
+    directory = raw or os.path.join(tempfile.gettempdir(), "pdf2zh_metrics")
+    try:
+        os.makedirs(directory, exist_ok=True)
+    except OSError:
+        fallback = os.path.join(tempfile.gettempdir(), "pdf2zh_metrics")
+        os.makedirs(fallback, exist_ok=True)
+        return fallback
+    return directory
+
+
+def _write_json_atomic(path: str, payload: Any) -> None:
+    directory = os.path.dirname(path)
+    fd, tmp = tempfile.mkstemp(prefix=".metrics-", suffix=".tmp", dir=directory)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    finally:
+        try:
+            if os.path.exists(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+
+
+def _merge_engine_metrics(target: Dict[str, Dict[str, Any]], source: Any) -> None:
+    if not isinstance(source, dict):
+        return
+    for name, raw in source.items():
+        if not isinstance(raw, dict):
+            continue
+        m = target.setdefault(
+            str(name),
+            {
+                "requests": 0,
+                "ok": 0,
+                "errors": 0,
+                "rate_limited": 0,
+                "cache_hits": 0,
+                "total_latency_s": 0.0,
+                "last_error": "",
+            },
+        )
+        for key in ("requests", "ok", "errors", "rate_limited", "cache_hits"):
+            try:
+                m[key] += int(raw.get(key) or 0)
+            except (TypeError, ValueError):
+                pass
+        try:
+            m["total_latency_s"] += max(0.0, float(raw.get("total_latency_s") or 0.0))
+        except (TypeError, ValueError):
+            pass
+        err = raw.get("last_error")
+        if err and not m.get("last_error"):
+            m["last_error"] = str(err)[:300]
+
+
+def _prune_metrics_files(directory: str) -> None:
+    """每小时最多一次：删除超过 ``_METRICS_MAX_AGE`` 的 PID 指标文件。"""
+    global _last_metrics_cleanup
+    now = time.time()
+    if now - _last_metrics_cleanup < 3600.0:
+        return
+    _last_metrics_cleanup = now
+    cutoff = now - _METRICS_MAX_AGE
+    try:
+        for name in os.listdir(directory):
+            if not (name.startswith("metrics-") and name.endswith(".json")):
+                continue
+            path = os.path.join(directory, name)
+            try:
+                if os.path.getmtime(path) < cutoff:
+                    os.remove(path)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
+def flush_engine_metrics() -> int:
+    """把当前进程内存指标快照写入共享目录（供 API 进程汇总）。
+
+    只在任务/chunk 收尾等低频节点调用，不进入每个翻译请求的热路径。
+    返回写入的引擎数量；失败静默返回 0，不影响翻译产物。
+    """
+    with _engine_metrics_lock:
+        if not _engine_metrics:
+            return 0
+        engines = {name: dict(m) for name, m in _engine_metrics.items()}
+    path = os.path.join(_metrics_dir(), f"metrics-{os.getpid()}.json")
+    payload = {
+        "pid": os.getpid(),
+        "updated_at": time.time(),
+        "engines": engines,
+    }
+    try:
+        _write_json_atomic(path, payload)
+    except Exception as exc:  # noqa: BLE001 -- 指标落盘失败不影响翻译
+        logger.debug("engine metrics flush failed: %s", exc)
+        return 0
+    _prune_metrics_files(os.path.dirname(path))
+    return len(engines)
 
 
 def _record_engine_call(
@@ -515,20 +634,61 @@ def _record_engine_call(
 
 
 def engine_metrics_snapshot() -> Dict[str, Dict[str, Any]]:
-    """每引擎指标快照（拷贝；含平均延迟）。"""
+    """每引擎指标快照（本进程 + 并行 worker 已 flush 的文件，含平均延迟）。
+
+    文件按 PID 命名；当前进程只读其他 PID 的文件，避免与内存计数重复。
+    """
     with _engine_metrics_lock:
         out: Dict[str, Dict[str, Any]] = {}
-        for name, m in _engine_metrics.items():
-            d = dict(m)
-            d["avg_latency_s"] = round(d["total_latency_s"] / max(1, d["requests"]), 3)
-            out[name] = d
-        return out
+        _merge_engine_metrics(out, _engine_metrics)
+    directory = _metrics_dir()
+    try:
+        names = [
+            n
+            for n in os.listdir(directory)
+            if n.startswith("metrics-") and n.endswith(".json")
+        ]
+    except OSError:
+        names = []
+    own_name = f"metrics-{os.getpid()}.json"
+    cutoff = time.time() - _METRICS_MAX_AGE
+    for name in names:
+        if name == own_name:
+            continue
+        path = os.path.join(directory, name)
+        try:
+            if os.path.getmtime(path) < cutoff:
+                continue
+            with open(path, "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        _merge_engine_metrics(
+            out, data.get("engines") if isinstance(data, dict) else None
+        )
+    for d in out.values():
+        d["avg_latency_s"] = round(
+            float(d.get("total_latency_s") or 0.0)
+            / max(1, int(d.get("requests") or 0)),
+            3,
+        )
+    return out
 
 
 def _reset_engine_metrics() -> None:
-    """清空指标（测试隔离 / 服务重载）。"""
+    """清空指标（测试隔离 / 服务重载）；同时清理共享目录里的 PID 文件。"""
     with _engine_metrics_lock:
         _engine_metrics.clear()
+    directory = _metrics_dir()
+    try:
+        for name in os.listdir(directory):
+            if name.startswith("metrics-") and name.endswith(".json"):
+                try:
+                    os.remove(os.path.join(directory, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def _throttle(default_rpm: float = 0.0, engine: str = "") -> None:
@@ -569,6 +729,43 @@ def _throttle(default_rpm: float = 0.0, engine: str = "") -> None:
         time.sleep(delay)
 
 
+class _InFlightCall:
+    """同文本并发翻译的共享结果：一个线程发请求，其余线程等待其完成。"""
+
+    __slots__ = ("event", "result", "error")
+
+    def __init__(self) -> None:
+        self.event = threading.Event()
+        self.result: Optional[str] = None
+        self.error: Optional[BaseException] = None
+
+    def resolve(self, result: Optional[str]) -> None:
+        self.result = result
+        self.event.set()
+
+    def reject(self, error: BaseException) -> None:
+        self.error = error
+        self.event.set()
+
+    def wait(self) -> Optional[str]:
+        self.event.wait()
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+#: 同文本 single-flight 表。key 与缓存一致（engine, params, original_text）；
+#: 仅合并同进程内的并发未命中（缓存命中仍走 LRU 快速路径）。
+_inflight_lock = threading.Lock()
+_inflight_calls: Dict[Tuple[str, str, str], _InFlightCall] = {}
+
+
+def _reset_inflight_translations() -> None:
+    """清空 single-flight 表（测试隔离）。"""
+    with _inflight_lock:
+        _inflight_calls.clear()
+
+
 class BaseTranslator:
     name = "base"
     envs = {}
@@ -579,6 +776,9 @@ class BaseTranslator:
     #: 单次请求的输入上限（字符）；0 = 不限制。超过时 ``translate()`` 会在
     #: 自然边界切分后逐段翻译并拼接，避免服务商静默截断（Bing 只收 1000 字）。
     max_input_chars = 0
+    #: 该引擎是否实现了真正的原生批量接口。默认逐条循环不是原生批量：
+    #: 批处理层必须据此选择“原生 translate_batch”还是“分隔符合并成一次请求”。
+    supports_native_batch = False
 
     def __init__(self, lang_in: str, lang_out: str, model: str, ignore_cache: bool):
         lang_in = self.lang_map.get(lang_in.lower(), lang_in)
@@ -634,12 +834,90 @@ class BaseTranslator:
         :param text: text to translate
         :return: translated text
         """
-        if not (self.ignore_cache or ignore_cache):
-            cache = self.cache.get(text)
-            if cache is not None:
-                _record_engine_call(self.name, 0.0, "cache")
-                return cache
+        if self.ignore_cache or ignore_cache:
+            return self._translate_and_store(text)
 
+        cache = self.cache.get(text)
+        if cache is not None:
+            _record_engine_call(self.name, 0.0, "cache")
+            return cache
+
+        # 并行线程同时错过缓存（重复页眉/页脚/同文段落）时只让一个线程
+        # 发请求，其余等待共享结果，避免 N 倍网络请求与限流失真。
+        cache_obj = getattr(self, "cache", None)
+        engine_key = getattr(cache_obj, "translate_engine", None) or getattr(
+            self, "name", type(self).__name__
+        )
+        params_key = getattr(cache_obj, "translate_engine_params", None)
+        if params_key is None:
+            params_key = json.dumps(
+                {
+                    "lang_in": getattr(self, "lang_in", ""),
+                    "lang_out": getattr(self, "lang_out", ""),
+                    "model": getattr(self, "model", None),
+                },
+                sort_keys=True,
+                default=str,
+            )
+        key = (str(engine_key), str(params_key), text)
+        with _inflight_lock:
+            call = _inflight_calls.get(key)
+            if call is None:
+                call = _InFlightCall()
+                _inflight_calls[key] = call
+                owner = True
+            else:
+                owner = False
+
+        if not owner:
+            result = call.wait()
+            _record_engine_call(self.name, 0.0, "cache")
+            return result
+
+        try:
+            # 拿到 owner 后再查一次：可能在首次 miss 与取锁之间已被别的线程写入。
+            cached = self.cache.get(text)
+            if cached is not None:
+                _record_engine_call(self.name, 0.0, "cache")
+                call.resolve(cached)
+                return cached
+            # 跨进程合并：并行页 worker 是独立进程，同一段文本仍会各翻一次。
+            lease = None
+            try:
+                from pdf2zh import inflight
+
+                if inflight.enabled():
+                    lease = inflight.join(key[0] + "\x00" + key[1] + "\x00" + key[2])
+            except Exception as exc:  # noqa: BLE001 -- 合并失败不影响翻译
+                logger.debug("inflight join failed: %s", exc)
+            if lease is not None and lease.mode == "reuse" and lease.shared is not None:
+                _record_engine_call(self.name, 0.0, "cache")
+                try:
+                    self.cache.set(text, lease.shared)
+                except Exception:  # noqa: BLE001 -- 写缓存失败不丢这次结果
+                    logger.debug("inflight reuse cache write failed", exc_info=True)
+                lease.release()
+                call.resolve(lease.shared)
+                return lease.shared
+            try:
+                result = self._translate_and_store(text)
+                if lease is not None:
+                    lease.publish(result)
+                call.resolve(result)
+                return result
+            finally:
+                if lease is not None:
+                    lease.release()
+        except BaseException as exc:
+            call.reject(exc)
+            raise
+        finally:
+            with _inflight_lock:
+                if _inflight_calls.get(key) is call:
+                    del _inflight_calls[key]
+
+    def _translate_and_store(self, text: str) -> str:
+        """执行一次真实翻译（节流 + 重试 + 指标 + 缓存写入）。"""
         _throttle(getattr(self, "default_rpm", 0.0), self.name)
         started = time.perf_counter()
         try:
@@ -1013,6 +1291,11 @@ class BingTranslator(BaseTranslator):
     #: sid/token 的有效期（秒）。Bing 的 AbusePrevention token 本身有时限，
     #: 保守取 5 分钟；服务端一旦拒绝立即失效并重取，绝不带着坏 token 重试。
     _SID_TTL = 300.0
+    #: Edge 免费翻译端点：与 www.bing.com 不同域。实测 ttranslatev3 被出口 IP
+    #: 风控（403）时，这里仍可能拿到 token 并翻译成功。
+    _EDGE_AUTH_URL = "https://edge.microsoft.com/translate/auth"
+    _EDGE_API_URL = "https://api-edge.cognitive.microsofttranslator.com/translate"
+    _EDGE_TOKEN_TTL = 480.0
 
     def __init__(
         self, lang_in, lang_out, model, ignore_cache=False, envs=None, **kwargs
@@ -1028,6 +1311,9 @@ class BingTranslator(BaseTranslator):
         #: 是纯浪费（实测一次 4.9s），token 在有效期内可复用。
         self._sid_lock = threading.Lock()
         self._sid_cache = None
+        #: Edge 端点的 Bearer token（跨段复用，401/403 时失效）。
+        self._edge_lock = threading.Lock()
+        self._edge_token = None
 
     @property
     def session(self) -> "requests.Session":
@@ -1071,13 +1357,53 @@ class BingTranslator(BaseTranslator):
         with self._sid_lock:
             self._sid_cache = None
 
+    def _get_edge_token(self, force: bool = False) -> str:
+        """Edge 翻译端点的 Bearer token（缓存 ``_EDGE_TOKEN_TTL`` 秒）。"""
+        with self._edge_lock:
+            cached = self._edge_token
+            if not force and cached and cached[0] > time.time():
+                return cached[1]
+        response = self.session.get(
+            self._EDGE_AUTH_URL, headers=self.headers, timeout=HTTP_TIMEOUT
+        )
+        response.raise_for_status()
+        token = (response.text or "").strip()
+        if not token:
+            raise ValueError("Bing edge auth returned an empty token")
+        with self._edge_lock:
+            self._edge_token = (time.time() + self._EDGE_TOKEN_TTL, token)
+        return token
+
+    def _invalidate_edge_token(self) -> None:
+        with self._edge_lock:
+            self._edge_token = None
+
+    def _translate_via_edge(self, text: str) -> str:
+        """Edge 端点（api-edge.cognitive.microsofttranslator.com）翻译一次。"""
+        token = self._get_edge_token()
+        response = self.session.post(
+            self._EDGE_API_URL,
+            params={"api-version": "3.0", "from": self.lang_in, "to": self.lang_out},
+            headers={
+                **self.headers,
+                "Authorization": f"Bearer {token}",
+                "Content-Type": "application/json",
+            },
+            json=[{"Text": text}],
+            timeout=HTTP_TIMEOUT,
+        )
+        if response.status_code in (401, 403):
+            self._invalidate_edge_token()
+        response.raise_for_status()
+        return response.json()[0]["translations"][0]["text"]
+
     @_provider_retry()
     def do_translate(self, text):
         text = text[:1000]  # bing translate max length
         last_error: Optional[Exception] = None
         for attempt in (1, 2):
-            url, ig, iid, key, token = self._get_sid(force=attempt == 2)
             try:
+                url, ig, iid, key, token = self._get_sid(force=attempt == 2)
                 response = self.session.post(
                     f"{url}ttranslatev3?IG={ig}&IID={iid}",
                     data={
@@ -1098,6 +1424,14 @@ class BingTranslator(BaseTranslator):
             except (requests.RequestException, ValueError) as exc:
                 last_error = exc
                 self._invalidate_sid()
+        # 只有“被风控/限流”类失败才换 Edge 端点：400 是请求本身错误，
+        # 换域名也没用，还会掩盖真正的参数问题。
+        status = getattr(getattr(last_error, "response", None), "status_code", None)
+        if status in (401, 403, 429) or _is_rate_limited_error(last_error):
+            try:
+                return self._translate_via_edge(text)
+            except Exception as edge_exc:  # noqa: BLE001 -- 保留原错误更可诊断
+                logger.debug("Bing edge fallback failed: %s", edge_exc)
         assert last_error is not None
         raise last_error
 
@@ -1105,6 +1439,7 @@ class BingTranslator(BaseTranslator):
 class DeepLTranslator(BaseTranslator):
     # https://github.com/DeepLcom/deepl-python
     name = "deepl"
+    supports_native_batch = True
     envs = {
         "DEEPL_AUTH_KEY": None,
     }
@@ -1704,6 +2039,7 @@ class AnthropicTranslator(BaseTranslator):
 class AzureTranslator(BaseTranslator):
     # https://github.com/Azure/azure-sdk-for-python
     name = "azure"
+    supports_native_batch = True
     envs = {
         "AZURE_ENDPOINT": "https://api.translator.azure.cn",
         "AZURE_API_KEY": None,
@@ -1773,6 +2109,7 @@ class AzureTranslator(BaseTranslator):
 class TencentTranslator(BaseTranslator):
     # https://github.com/TencentCloud/tencentcloud-sdk-python
     name = "tencent"
+    supports_native_batch = _tmt_batch_available
     envs = {
         "TENCENTCLOUD_SECRET_ID": None,
         "TENCENTCLOUD_SECRET_KEY": None,
@@ -1782,7 +2119,7 @@ class TencentTranslator(BaseTranslator):
         self, lang_in, lang_out, model, envs=None, ignore_cache=False, **kwargs
     ):
         self.set_envs(envs)
-        super().__init__(lang_in, lang_out, model)
+        super().__init__(lang_in, lang_out, model, ignore_cache)
         try:
             cred = _tmt_credential.DefaultCredentialProvider().get_credential()
         except EnvironmentError:
@@ -1800,14 +2137,17 @@ class TencentTranslator(BaseTranslator):
         self.req.Source = self.lang_in
         self.req.Target = self.lang_out
         self.req.ProjectId = 0
+        # 共享翻译器实例会被多线程调用：req 是可变对象，赋值与发送必须原子。
+        self._req_lock = threading.Lock()
 
     # Tencent API limit: 6000 chars per request. Use 5000 as safe threshold.
     _MAX_CHARS = 5000
 
     def _translate_chunk(self, text):
-        self.req.SourceText = text
-        resp: _TextTranslateResponse = self.client.TextTranslate(self.req)
-        return resp.TargetText
+        with self._req_lock:
+            self.req.SourceText = text
+            resp: _TextTranslateResponse = self.client.TextTranslate(self.req)
+            return resp.TargetText
 
     @_provider_retry()
     def do_translate(self, text):
@@ -1827,6 +2167,68 @@ class TencentTranslator(BaseTranslator):
             chunks.append(current)
 
         return "".join(self._translate_chunk(c) for c in chunks)
+
+    @_provider_retry()
+    def translate_batch(self, texts: list[str]) -> list[str]:
+        """Tencent 原生批量（TextTranslateBatch）：一次请求多段。
+
+        SDK 没有批量模型时退回逐条；批量失败时逐条回退，绝不丢译文。
+        """
+        if not _tmt_batch_available:
+            return super().translate_batch(texts)
+        items = list(texts)
+        results: list = [None] * len(items)
+        misses = []
+        for i, text in enumerate(items):
+            cached = self.cache.get(text)
+            if cached is not None:
+                results[i] = cached
+            else:
+                misses.append((i, text))
+
+        groups: list[list[tuple[int, str]]] = []
+        current: list[tuple[int, str]] = []
+        current_len = 0
+        for i, text in misses:
+            if current and current_len + len(text) > self._MAX_CHARS:
+                groups.append(current)
+                current, current_len = [], 0
+            current.append((i, text))
+            current_len += len(text)
+        if current:
+            groups.append(current)
+
+        for group in groups:
+            request = _TextTranslateBatchRequest()
+            request.Source = self.lang_in
+            request.Target = self.lang_out
+            request.ProjectId = 0
+            request.SourceTextList = [text for _, text in group]
+            _throttle(self.default_rpm, self.name)
+            began = time.perf_counter()
+            try:
+                response = self.client.TextTranslateBatch(request)
+                outputs = list(getattr(response, "TargetTextList", None) or [])
+                if len(outputs) != len(group):
+                    raise ValueError(
+                        f"Tencent batch returned {len(outputs)} results for "
+                        f"{len(group)} inputs"
+                    )
+            except Exception as exc:
+                _record_engine_call(
+                    self.name, time.perf_counter() - began, "error", str(exc)
+                )
+                for i, text in group:
+                    results[i] = self.translate(text)
+                continue
+            _record_engine_call(self.name, time.perf_counter() - began, "ok")
+            for (i, text), output in zip(group, outputs):
+                results[i] = output
+                self.cache.set(text, output)
+        return [
+            result if result is not None else items[i]
+            for i, result in enumerate(results)
+        ]
 
 
 class AnythingLLMTranslator(BaseTranslator):
@@ -2642,6 +3044,8 @@ class CohereTranslator(OpenAITranslator):
 class YoudaoTranslator(BaseTranslator):
     # https://ai.youdao.com/DOCSIRMA/html/trans/api/wbfy/index.html
     name = "youdao"
+    #: v3 接口支持多个 q，一次请求返回同序的 translation 列表。
+    supports_native_batch = True
     envs = {
         "YOUDAO_APP_KEY": None,
         "YOUDAO_APP_SECRET": None,
@@ -2695,7 +3099,25 @@ class YoudaoTranslator(BaseTranslator):
     def _sign(
         cls, app_key: str, text: str, salt: str, curtime: str, app_secret: str
     ) -> str:
-        raw = app_key + cls._truncate(text) + salt + curtime + app_secret
+        return cls._sign_many(app_key, [text], salt, curtime, app_secret)
+
+    @classmethod
+    def _sign_many(
+        cls,
+        app_key: str,
+        texts: list[str],
+        salt: str,
+        curtime: str,
+        app_secret: str,
+    ) -> str:
+        """多 q 签名：每个 q 都按「前 10 + 长度 + 后 10」截断后依次拼接。"""
+        raw = (
+            app_key
+            + "".join(cls._truncate(t) for t in texts)
+            + salt
+            + curtime
+            + app_secret
+        )
         return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
     @_provider_retry()
@@ -2729,6 +3151,99 @@ class YoudaoTranslator(BaseTranslator):
         if not translated:
             raise ValueError("Youdao returned no translation")
         return translated[0]
+
+    #: v3 单个请求最多 10 个 q（官方上限）；字符预算防止请求体过大。
+    _BATCH_MAX = 10
+    _BATCH_CHARS = 4000
+
+    @_provider_retry()
+    def translate_batch(self, texts: list[str]) -> list[str]:
+        """Youdao 原生批量：多个 q 一次请求，按 translation 列表回填。
+
+        分组超过段数/字符预算时拆分；任一请求失败只对该组逐条回退。
+        """
+        items = list(texts)
+        results: list = [None] * len(items)
+        misses = []
+        for i, text in enumerate(items):
+            cached = self.cache.get(text)
+            if cached is not None:
+                results[i] = cached
+            else:
+                misses.append((i, text))
+
+        groups: list[list[tuple[int, str]]] = []
+        current: list[tuple[int, str]] = []
+        current_len = 0
+        for i, text in misses:
+            if current and (
+                len(current) >= self._BATCH_MAX
+                or current_len + len(text) > self._BATCH_CHARS
+            ):
+                groups.append(current)
+                current, current_len = [], 0
+            current.append((i, text))
+            current_len += len(text)
+        if current:
+            groups.append(current)
+
+        for group in groups:
+            if len(group) == 1:
+                i, text = group[0]
+                results[i] = self.translate(text)
+                continue
+            qs = [text for _, text in group]
+            salt = str(uuid.uuid4())
+            curtime = str(int(time.time()))
+            payload = {
+                "q": qs,
+                "from": self.lang_in,
+                "to": self.lang_out,
+                "appKey": self.envs["YOUDAO_APP_KEY"],
+                "salt": salt,
+                "sign": self._sign_many(
+                    self.envs["YOUDAO_APP_KEY"],
+                    qs,
+                    salt,
+                    curtime,
+                    self.envs["YOUDAO_APP_SECRET"],
+                ),
+                "signType": "v3",
+                "curtime": curtime,
+            }
+            _throttle(self.default_rpm, self.name)
+            began = time.perf_counter()
+            try:
+                response = self.session.post(
+                    self.endpoint, data=payload, timeout=HTTP_TIMEOUT
+                )
+                response.raise_for_status()
+                data = response.json()
+                if str(data.get("errorCode", "0")) != "0":
+                    raise ValueError(
+                        f"Youdao error {data.get('errorCode')}: {data.get('msg') or ''}"
+                    )
+                translated = list(data.get("translation") or [])
+                if len(translated) != len(group):
+                    raise ValueError(
+                        f"Youdao batch returned {len(translated)} results for "
+                        f"{len(group)} inputs"
+                    )
+            except Exception as exc:
+                _record_engine_call(
+                    self.name, time.perf_counter() - began, "error", str(exc)
+                )
+                for i, text in group:
+                    results[i] = self.translate(text)
+                continue
+            _record_engine_call(self.name, time.perf_counter() - began, "ok")
+            for (i, text), output in zip(group, translated):
+                results[i] = output
+                self.cache.set(text, output)
+        return [
+            result if result is not None else items[i]
+            for i, result in enumerate(results)
+        ]
 
 
 def build_translator_registry() -> list:

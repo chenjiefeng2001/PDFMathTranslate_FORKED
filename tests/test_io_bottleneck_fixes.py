@@ -19,7 +19,11 @@ import threading
 import pytest
 from fastapi.testclient import TestClient
 
-from pdf2zh.cache import TranslationCache as LegacyCache, _TranslationCache
+from pdf2zh.cache import (
+    TranslationCache as LegacyCache,
+    _TranslationCache,
+    _TranslationCacheV2,
+)
 from pdf2zh.services.api import create_api_app
 from pdf2zh.services.runtime_service import (
     _EVENT_RING_SIZE,
@@ -104,8 +108,8 @@ class TestLegacyCacheRetry:
             calls["ok"] = True
             return None
 
-        orig = _TranslationCache.create
-        _TranslationCache.create = staticmethod(fake_create)
+        orig = _TranslationCacheV2.create
+        _TranslationCacheV2.create = staticmethod(fake_create)
         try:
             cache.set("hello", "世界")
             from pdf2zh.cache import flush_translation_cache
@@ -114,7 +118,7 @@ class TestLegacyCacheRetry:
             assert calls["ok"] is True
             assert calls["n"] == 2
         finally:
-            _TranslationCache.create = orig
+            _TranslationCacheV2.create = orig
 
     def test_get_retries_then_returns_none(self):
         cache = LegacyCache.__new__(LegacyCache)
@@ -129,11 +133,15 @@ class TestLegacyCacheRetry:
 
         orig = _TranslationCache.get_or_none
         _TranslationCache.get_or_none = staticmethod(fake_get_or_none)
+        from pdf2zh import cache as cache_mod
+
+        cache_mod._reset_legacy_probe(False)
         try:
             assert cache.get("missing") is None
             assert calls["n"] == 2
         finally:
             _TranslationCache.get_or_none = orig
+            cache_mod._reset_legacy_probe()
 
 
 # ── P1-1 ────────────────────────────────────────────────────────────────────

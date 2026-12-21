@@ -829,6 +829,38 @@ class TestProviderHardening(unittest.TestCase):
             t.do_translate("two")
         self.assertEqual(fake.get.call_count, 2, "token 被拒后必须重取")
 
+    def test_bing_falls_back_to_edge_endpoint_when_blocked(self):
+        """ttranslatev3 被风控（403）时改用 Edge 端点，token 在有效期内复用。"""
+        t, fake = self._bing()
+
+        def _get(url, **kwargs):
+            if "edge.microsoft.com" in url:
+                return _FakeResponse(text="edge-token")
+            return _FakeResponse(
+                text=self._BING_PAGE, url="https://www.bing.com/translator"
+            )
+
+        fake.get.side_effect = _get
+
+        def _post(url, **kwargs):
+            if "ttranslatev3" in url:
+                return _FakeResponse(status=403)
+            return _FakeResponse(payload=[{"translations": [{"text": "你好"}]}])
+
+        fake.post.side_effect = _post
+
+        self.assertEqual(t.do_translate("one"), "你好")
+        auth_calls = [
+            c for c in fake.get.call_args_list if "edge.microsoft.com" in str(c)
+        ]
+        self.assertEqual(len(auth_calls), 1)
+
+        self.assertEqual(t.do_translate("two"), "你好")
+        auth_calls = [
+            c for c in fake.get.call_args_list if "edge.microsoft.com" in str(c)
+        ]
+        self.assertEqual(len(auth_calls), 1, "edge token 应在有效期内复用")
+
     def test_bing_page_format_change_is_a_readable_error(self):
         t, fake = self._bing()
         fake.get.return_value = _FakeResponse(text="<html>changed</html>")
@@ -1228,6 +1260,59 @@ class TestNativeBatch(unittest.TestCase):
         self.assertEqual(t.client.translate.call_count, 1)
         args, kwargs = t.client.translate.call_args
         self.assertEqual(kwargs["body"], ["a", "b"])
+
+    def test_youdao_uses_one_multi_q_request(self):
+        t = self._make(
+            "YoudaoTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={"YOUDAO_APP_KEY": "k", "YOUDAO_APP_SECRET": "s"},
+        )
+        fake = mock.Mock()
+        fake.proxies = {}
+        response = mock.Mock()
+        response.raise_for_status = mock.Mock()
+        response.json.return_value = {
+            "errorCode": "0",
+            "translation": ["一", "二"],
+        }
+        fake.post.return_value = response
+        t._session_local.session = fake
+
+        self.assertEqual(
+            t.translate_batch(["native-youdao-a", "native-youdao-b"]), ["一", "二"]
+        )
+        self.assertEqual(fake.post.call_count, 1)
+        payload = fake.post.call_args.kwargs["data"]
+        self.assertEqual(payload["q"], ["native-youdao-a", "native-youdao-b"])
+
+    def test_tencent_uses_native_batch_when_sdk_supports_it(self):
+        from types import SimpleNamespace
+
+        from pdf2zh import translator as tr
+
+        if not tr._tmt_batch_available:
+            self.skipTest("tencent TextTranslateBatch unavailable in this SDK")
+        t = self._make(
+            "TencentTranslator",
+            lang_in="en",
+            lang_out="zh",
+            model=None,
+            envs={
+                "TENCENTCLOUD_SECRET_ID": "id",
+                "TENCENTCLOUD_SECRET_KEY": "key",
+            },
+        )
+        t.client = mock.Mock()
+        t.client.TextTranslateBatch.return_value = SimpleNamespace(
+            TargetTextList=["一", "二"]
+        )
+
+        self.assertEqual(
+            t.translate_batch(["native-tencent-a", "native-tencent-b"]), ["一", "二"]
+        )
+        self.assertEqual(t.client.TextTranslateBatch.call_count, 1)
 
 
 if __name__ == "__main__":

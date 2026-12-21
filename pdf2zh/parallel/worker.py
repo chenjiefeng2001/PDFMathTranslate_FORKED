@@ -33,6 +33,29 @@ logger = logging.getLogger(__name__)
 _TRANSLATION_CACHE = None
 _TRANSLATION_CACHE_LOCK = threading.Lock()
 
+#: 最近一次读取的共享 PDF 源文件字节。同一 worker 在暖池里处理同一文档的
+#: 多个 chunk 时，避免每个 chunk 都从磁盘重读整份 PDF；按
+#: ``PDF2ZH_WORKER_SOURCE_CACHE_MB``（默认 64，0 关闭）限制缓存单文件大小。
+_SOURCE_CACHE = None
+_SOURCE_CACHE_LOCK = threading.Lock()
+
+
+def clear_worker_source_cache() -> None:
+    """清空 worker 的共享源文件字节缓存（测试隔离 / 释放内存）。"""
+    global _SOURCE_CACHE
+    with _SOURCE_CACHE_LOCK:
+        _SOURCE_CACHE = None
+
+
+def _source_cache_limit_bytes() -> int:
+    raw = (os.environ.get("PDF2ZH_WORKER_SOURCE_CACHE_MB") or "").strip()
+    if not raw:
+        return 64 * 1024 * 1024
+    try:
+        return max(0, int(raw)) * 1024 * 1024
+    except ValueError:
+        return 64 * 1024 * 1024
+
 
 def _shared_translation_cache():
     """返回本进程唯一的 TranslationCache（首次调用时创建）。"""
@@ -166,11 +189,34 @@ def init_worker_process(backend: Optional[str] = None) -> None:
 
 
 def _chunk_source_bytes(task: ChunkTask) -> bytes:
-    """chunk 的 PDF 字节：优先读共享文件，兼容旧的 fp_bytes 契约。"""
-    if task.fp_path:
+    """chunk 的 PDF 字节：优先读共享文件，兼容旧的 fp_bytes 契约。
+
+    同 worker 内连续处理同一源文件的多个 chunk 时缓存字节（带 mtime/size
+    键，避免文件被替换后读到旧内容），把 N 次整份 PDF 读盘降为 1 次。
+    """
+    global _SOURCE_CACHE
+    if not task.fp_path:
+        return task.fp_bytes
+    try:
+        stat = os.stat(task.fp_path)
+        cache_key = (task.fp_path, stat.st_mtime_ns, stat.st_size)
+    except OSError:
+        cache_key = None
+    limit = _source_cache_limit_bytes()
+    if cache_key is not None and limit > 0:
+        with _SOURCE_CACHE_LOCK:
+            cached = _SOURCE_CACHE
+            if cached is not None and cached[0] == cache_key:
+                return cached[1]
+    try:
         with open(task.fp_path, "rb") as fh:
-            return fh.read()
-    return task.fp_bytes
+            data = fh.read()
+    except OSError:
+        return task.fp_bytes
+    if cache_key is not None and limit > 0 and len(data) <= limit:
+        with _SOURCE_CACHE_LOCK:
+            _SOURCE_CACHE = (cache_key, data)
+    return data
 
 
 def execute_chunk(task: ChunkTask) -> ChunkResult:
@@ -408,3 +454,10 @@ def execute_chunk(task: ChunkTask) -> ChunkResult:
             flush_translation_cache()
         except Exception:  # noqa: BLE001
             logger.debug("failed to flush worker translation cache", exc_info=True)
+        # 引擎指标按 PID 落盘，API 主进程汇总；低频 chunk 收尾写入。
+        try:
+            from pdf2zh.translator import flush_engine_metrics
+
+            flush_engine_metrics()
+        except Exception:  # noqa: BLE001
+            logger.debug("failed to flush worker engine metrics", exc_info=True)

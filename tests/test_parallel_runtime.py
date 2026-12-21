@@ -520,6 +520,7 @@ class TestHighLevelDelegation:
 
         seen = {}
         shared = {"broken": 0}
+        import contextlib
 
         class FakeSharedPool:
             def get(self):
@@ -527,6 +528,10 @@ class TestHighLevelDelegation:
 
             def mark_broken(self):
                 shared["broken"] += 1
+
+            @contextlib.contextmanager
+            def lease(self):
+                yield self.get()
 
         monkeypatch.setenv("PDF2ZH_WARM_POOL", "1")
         monkeypatch.setattr(

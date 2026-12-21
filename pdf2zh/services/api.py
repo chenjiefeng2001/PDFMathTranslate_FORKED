@@ -21,6 +21,8 @@ TaskProgressEvent / RuntimeNoticeEvent（客户端无关，见 gui/events.py）�
     GET    /api/cache/stats                  翻译缓存统计（行数 / 大小 / LRU）
     POST   /api/cache/prune                  按保留行数裁剪旧缓存（可选 VACUUM）
     DELETE /api/cache                       清空翻译缓存
+    POST   /api/cache/migrate                后台迁移旧库到 v2（哈希主键）
+    GET    /api/cache/migrate                迁移进度
 
     GET    /api/selftest/babeldoc            BabelDOC 导入链路自检
     GET    /api/selftest/magicpdf            MinerU/magic-pdf 可用性探测
@@ -702,7 +704,123 @@ def create_api_app(
 
     # ── 翻译缓存维护 ─────────────────────────────────────────────────────
     # legacy 缓存没有淘汰机制（实测 1.28 GB / 547k 行）：这里给桌面端与运维
-    # 一个查看/裁剪/清空的入口，而不是逼用户手删 ~/.cache/pdf2zh。
+    # 一个查看/裁剪/清空/迁移的入口，而不是逼用户手删 ~/.cache/pdf2zh。
+
+    #: 旧库 → v2（哈希主键）后台迁移的状态（单进程单任务）。
+    _cache_migration: Dict[str, Any] = {
+        "running": False,
+        "done": False,
+        "error": "",
+        "copied": 0,
+        "scanned": 0,
+        "last_id": 0,
+    }
+    _cache_migration_lock = threading.Lock()
+
+    def _migration_state_path() -> str:
+        """迁移进度文件与缓存库同目录（进程重启后可续跑）。"""
+        from pdf2zh.cache import _cache_db_path
+
+        return os.path.join(os.path.dirname(_cache_db_path()), "cache_migrate.json")
+
+    def _load_migration_state() -> Dict[str, Any]:
+        try:
+            with open(_migration_state_path(), "r", encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_migration_state(payload: Dict[str, Any]) -> None:
+        path = _migration_state_path()
+        try:
+            directory = os.path.dirname(path)
+            os.makedirs(directory, exist_ok=True)
+            fd, tmp = tempfile.mkstemp(
+                prefix=".cache-migrate-", suffix=".tmp", dir=directory
+            )
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    json.dump(payload, fh, ensure_ascii=False)
+                os.replace(tmp, path)
+            finally:
+                try:
+                    if os.path.exists(tmp):
+                        os.remove(tmp)
+                except OSError:
+                    pass
+        except OSError as exc:  # 进度落盘失败不影响迁移本身
+            logger.debug("cache migration state save failed: %s", exc)
+
+    def _run_cache_migration(batch: int) -> None:
+        from pdf2zh.cache import migrate_legacy_cache
+
+        with _cache_migration_lock:
+            start_id = int(_cache_migration.get("last_id") or 0)
+            base_copied = int(_cache_migration.get("copied") or 0)
+            base_scanned = int(_cache_migration.get("scanned") or 0)
+        last_saved = [0.0]
+
+        def _progress(copied: int, last_id: int) -> None:
+            total_copied = base_copied + copied
+            with _cache_migration_lock:
+                _cache_migration.update(copied=total_copied, last_id=last_id)
+            now = time.monotonic()
+            if now - last_saved[0] >= 2.0:
+                last_saved[0] = now
+                _save_migration_state(
+                    {
+                        "done": False,
+                        "copied": total_copied,
+                        "scanned": base_scanned + copied,
+                        "last_id": last_id,
+                        "updated_at": time.time(),
+                    }
+                )
+
+        try:
+            result = migrate_legacy_cache(
+                batch=batch, start_id=start_id, progress=_progress
+            )
+            total_copied = base_copied + result["copied"]
+            with _cache_migration_lock:
+                _cache_migration.update(
+                    running=False,
+                    done=True,
+                    copied=total_copied,
+                    scanned=base_scanned + result["scanned"],
+                    last_id=result["last_id"],
+                )
+                # 在锁内落盘：否则新一次 POST 可能在 running=False 之后、
+                # 保存之前读到旧进度并启动第二个迁移线程。
+                _save_migration_state(
+                    {
+                        "done": True,
+                        "copied": total_copied,
+                        "scanned": base_scanned + result["scanned"],
+                        "last_id": result["last_id"],
+                        "updated_at": time.time(),
+                    }
+                )
+        except Exception as exc:  # noqa: BLE001 -- 状态里回报，不让线程静默死
+            logger.exception("cache migration failed")
+            with _cache_migration_lock:
+                snapshot = dict(_cache_migration)
+                _cache_migration.update(
+                    running=False,
+                    done=False,
+                    error=f"{type(exc).__name__}: {exc}",
+                )
+                _save_migration_state(
+                    {
+                        "done": False,
+                        "copied": int(snapshot.get("copied") or 0),
+                        "scanned": int(snapshot.get("scanned") or 0),
+                        "last_id": int(snapshot.get("last_id") or 0),
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "updated_at": time.time(),
+                    }
+                )
 
     @app.get("/api/cache/stats")
     def get_cache_stats() -> Dict[str, Any]:
@@ -723,7 +841,9 @@ def create_api_app(
         if max_rows < 0 or max_rows > 10_000_000:
             raise HTTPException(400, "max_rows out of range (0..10000000)")
         return prune_translation_cache(
-            max_rows=max_rows, vacuum=bool(data.get("vacuum", False))
+            max_rows=max_rows,
+            vacuum=bool(data.get("vacuum", False)),
+            include_legacy=bool(data.get("include_legacy", True)),
         )
 
     @app.delete("/api/cache")
@@ -731,6 +851,50 @@ def create_api_app(
         from pdf2zh.cache import clear_translation_cache
 
         return clear_translation_cache()
+
+    @app.post("/api/cache/migrate")
+    def start_cache_migration(payload: Dict[str, Any] | None = None) -> Dict[str, Any]:
+        """后台把旧库搬到 v2（哈希主键）；重复调用返回 already running。
+
+        进度写在缓存目录的 ``cache_migrate.json``：进程重启后再次点击会从
+        ``last_id`` 续跑，而不是把几十万行重新扫描一遍。
+        """
+        saved = _load_migration_state()
+        with _cache_migration_lock:
+            if _cache_migration["running"]:
+                return {"started": False, "reason": "already running"}
+            _cache_migration.update(
+                running=True,
+                done=False,
+                error="",
+                copied=int(saved.get("copied") or 0),
+                scanned=int(saved.get("scanned") or 0),
+                last_id=int(saved.get("last_id") or 0),
+            )
+        try:
+            batch = int((payload or {}).get("batch", 2000))
+        except (TypeError, ValueError):
+            batch = 2000
+        batch = max(100, min(batch, 10000))
+        threading.Thread(
+            target=_run_cache_migration,
+            args=(batch,),
+            name="cache-migrate",
+            daemon=True,
+        ).start()
+        return {"started": True}
+
+    @app.get("/api/cache/migrate")
+    def cache_migration_status() -> Dict[str, Any]:
+        with _cache_migration_lock:
+            current = dict(_cache_migration)
+        if not current["running"]:
+            saved = _load_migration_state()
+            if saved:
+                for key in ("done", "copied", "scanned", "last_id", "error"):
+                    if key in saved:
+                        current[key] = saved[key]
+        return current
 
     # ── 翻译节流设置（GUI 设置抽屉） ─────────────────────────────────────
     # 为什么值得单独开端点：请求次数就是 RPM。实测 325 页 / 1787 块、4 线程

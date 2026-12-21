@@ -78,7 +78,11 @@ class ConfigManager:
             return
         self._initialized = True
 
-        self._config_path = Path.home() / ".config" / "PDFMathTranslate" / "config.json"
+        env_dir = (os.environ.get("PDF2ZH_CONFIG_DIR") or "").strip()
+        base = (
+            Path(env_dir) if env_dir else Path.home() / ".config" / "PDFMathTranslate"
+        )
+        self._config_path = base / "config.json"
         self._config_data = {}
 
         # 这里不要再加锁，因为外层可能已经加了锁 (get_instance), RLock也无妨

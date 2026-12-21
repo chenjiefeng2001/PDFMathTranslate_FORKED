@@ -371,6 +371,17 @@ Long-running tasks are guarded by several self-healing mechanisms; all knobs are
 | `PDF2ZH_RATE_CROSS_PROCESS` | `1` | Per-engine request throttle shared across processes (file-lock based), so parallel page workers cannot multiply the effective RPM. `0` falls back to the in-process limiter. |
 | `PDF2ZH_FALLBACK_ENGINES` | — | Comma/pipe-separated fallback engines (`bing,deepl`). When the primary engine fails (rate limit, network, 5xx, bad key), the next one is used and the failed engine cools down for 60s. Also settable via the `fallback_engines` config key. |
 | `PDF2ZH_CACHE_MAX_ROWS` | `200000` | Automatic translation-cache retention: oldest rows are dropped once the cache exceeds this many rows (`0` disables it). The check runs every 256 writes using `max(id)`, so it never scans the table on the hot path. |
+| `PDF2ZH_CHUNK_PAGES` | `16` | Target pages per parallel chunk (at least one chunk per worker; `0` restores the legacy `pages // workers` split). Smaller chunks improve load balance and retry granularity. |
+| `PDF2ZH_WORKER_SOURCE_CACHE_MB` | `64` | Per-worker cache of the shared source PDF bytes (bounded by file size; `0` disables). Avoids re-reading the whole PDF for each chunk in the same worker. |
+| `PDF2ZH_WARM_POOL_IDLE` | `0` | Idle seconds after which the shared warm process pool is released (only when no task holds a lease; `0` keeps it forever). Frees worker model memory on long-idle desktops. |
+| `PDF2ZH_PARAGRAPH_BATCH_WAIT` | `0.025` | Coalescing window (seconds, capped at 0.5) for dynamic paragraph batching. Raise it on high-concurrency anonymous endpoints, lower it for latency-sensitive LLM engines. |
+| `PDF2ZH_INFLIGHT_CROSS_PROCESS` | `0` | Opt-in merge of identical in-flight translations across parallel worker processes (shared lock + result file). Measured ~12 ms per miss on Windows, so it is off by default; `1` enables it for network/batch workloads. The in-process merge is always on. |
+| `PDF2ZH_INFLIGHT_DIR` | temp/pdf2zh_inflight | Shared state directory for cross-process translation merging. |
+| `PDF2ZH_INFLIGHT_TIMEOUT` | `60` | Max seconds a process waits for another process's in-flight translation before doing it itself. |
+| `PDF2ZH_INFLIGHT_TTL` | `600` | How long a published merge result stays reusable. |
+| `PDF2ZH_CONFIG_DIR` | ~/.config/PDFMathTranslate | Directory holding `config.json` (credentials, throttle settings). Tests point it at a temp dir so they never modify the real user config. |
+| `PDF2ZH_ENDPOINT_HEALTH_DIR` | temp/pdf2zh_endpoint_health | Shared directory for per-endpoint circuit-breaker state across the API process, parallel workers and the next kernel (changes are written atomically). |
+| `PDF2ZH_METRICS_DIR` | temp/pdf2zh_metrics | Shared directory where worker processes flush per-engine metrics snapshots; the API aggregates them into `/api/engines/{name}/metrics`. |
 | `PDF2ZH_MAX_FILE_SIZE` | — | Env-var equivalent of `--max-file-size` (MB). |
 | `HF_ENDPOINT` | — | HuggingFace mirror for model downloads (e.g. `https://hf-mirror.com`). |
 

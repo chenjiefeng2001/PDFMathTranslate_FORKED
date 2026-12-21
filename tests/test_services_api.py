@@ -193,6 +193,74 @@ class TestCacheMaintenance:
         cleared = client.delete("/api/cache").json()
         assert cleared["after"]["rows"] == 0
 
+    def test_migrate_endpoint_reports_progress(self, monkeypatch):
+        import time as _time
+
+        from pdf2zh import cache as cache_mod
+
+        seen = {}
+
+        def fake_migrate(batch=2000, max_batches=None, progress=None, start_id=0):
+            if progress:
+                progress(3, 3)
+            seen["batch"] = batch
+            seen["start_id"] = start_id
+            return {"scanned": 3, "copied": 3, "last_id": 3, "done": True}
+
+        monkeypatch.setattr(cache_mod, "migrate_legacy_cache", fake_migrate)
+        client = _client(monkeypatch)
+
+        started = client.post("/api/cache/migrate", json={"batch": 500}).json()
+        assert started == {"started": True}
+
+        body = {}
+        for _ in range(100):
+            body = client.get("/api/cache/migrate").json()
+            if not body["running"]:
+                break
+            _time.sleep(0.02)
+
+        assert body["done"] is True
+        assert body["copied"] == 3
+        assert seen["batch"] == 500
+        assert seen["start_id"] == 0
+
+    def test_migrate_resumes_from_saved_progress(self, monkeypatch):
+        import json
+        import time as _time
+        from pathlib import Path
+
+        from pdf2zh import cache as cache_mod
+
+        state = Path(cache_mod._cache_db_path()).parent / "cache_migrate.json"
+        state.write_text(
+            json.dumps({"done": False, "copied": 7, "scanned": 7, "last_id": 42}),
+            encoding="utf-8",
+        )
+        seen = {}
+
+        def fake_migrate(batch=2000, max_batches=None, progress=None, start_id=0):
+            seen["start_id"] = start_id
+            if progress:
+                progress(3, 45)
+            return {"scanned": 3, "copied": 3, "last_id": 45, "done": True}
+
+        monkeypatch.setattr(cache_mod, "migrate_legacy_cache", fake_migrate)
+        client = _client(monkeypatch)
+        assert client.post("/api/cache/migrate", json={"batch": 500}).json() == {
+            "started": True
+        }
+        body = {}
+        for _ in range(100):
+            body = client.get("/api/cache/migrate").json()
+            if not body["running"]:
+                break
+            _time.sleep(0.02)
+
+        assert seen["start_id"] == 42, "重启后必须从 last_id 续跑"
+        assert body["done"] is True
+        assert body["copied"] == 10, "已迁移的 7 行必须累加，而不是被覆盖"
+
 
 class TestTranslationSettings:
     """节流间隔设置（GET/PUT /api/settings/translation）。

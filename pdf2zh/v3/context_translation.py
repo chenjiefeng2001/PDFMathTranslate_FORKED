@@ -49,11 +49,33 @@ def _locate(model: DocumentModel, block):
     return 0, 0, "p0_0"
 
 
-def document_context_for(model: DocumentModel, block) -> dict:
-    """块 → 文档上下文（type/level/parent/domain/policy）。"""
-    pno, idx, bid = _locate(model, block)
+def _build_context_index(model):
+    """一次遍历建立 block id → (page, index, bid) 与 bid → section 索引。
+
+    旧实现每个 block 调 ``_locate`` 线性扫全部页/块，整体 O(N²)（1600 块
+    实测 94.5ms）。上下文翻译在循环外建一次索引即可线性化。
+    """
+    locations = {}
+    for page in model.pages:
+        for i, block in enumerate(page.blocks):
+            locations[id(block)] = (page.page_num, i, block_id(page.page_num, i))
+    sections = {}
+    for sec in (model.metadata or {}).get("sections", []) or []:
+        try:
+            sid = sec.get("section_id")
+            if sid is not None:
+                sections.setdefault(sid, sec)
+            for bid in sec.get("members", []) or []:
+                sections.setdefault(bid, sec)
+        except AttributeError:
+            continue
+    return locations, sections
+
+
+def _context_for_indexed(block, locations, sections) -> dict:
+    _pno, _idx, bid = locations.get(id(block), (0, 0, "p0_0"))
     pol = block.metadata.get("translation_policy") or {}
-    sec = _section_of(model, bid)
+    sec = sections.get(bid)
     domain = block.metadata.get("domain") or detect_domain(block.text or "")
     ctx = {
         "type": block.kind,
@@ -67,6 +89,12 @@ def document_context_for(model: DocumentModel, block) -> dict:
         "policy": pol,
     }
     return ctx
+
+
+def document_context_for(model: DocumentModel, block) -> dict:
+    """块 → 文档上下文（type/level/parent/domain/policy）。"""
+    locations, sections = _build_context_index(model)
+    return _context_for_indexed(block, locations, sections)
 
 
 def context_to_prompt(ctx: dict) -> str:
@@ -100,7 +128,8 @@ def translate_document_context_aware(
     }
     stats_lock = threading.Lock()
 
-    # 收集待翻译块
+    # 收集待翻译块；索引只建一次，避免每块重复线性扫页/块。
+    locations, sections = _build_context_index(model)
     pending = []
     for page in model.pages:
         for block in page.blocks:
@@ -114,7 +143,7 @@ def translate_document_context_aware(
                 with stats_lock:
                     stats["skipped"] += 1
                 continue
-            ctx = document_context_for(model, block)
+            ctx = _context_for_indexed(block, locations, sections)
             pinned = glossary.apply(text, domain=ctx.get("domain"))
             hit = pinned != text
             with stats_lock:

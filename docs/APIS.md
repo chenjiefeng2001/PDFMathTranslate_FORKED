@@ -120,7 +120,7 @@ proxy). Passing `allow_origins=["*"]` is **ignored** and logged as a warning.
 | `GET` | `/api/engines` | `[{ "name", "label", "envs": [{ "key", "configured" }] }]` — credential **values** are never returned. |
 | `GET` | `/api/engines/{name}/envs` | `{ "name", "envs": [{ "key", "configured", "masked" }] }`. `masked` is `""` (unset) or `abc****wxyz`. `404` if the engine is unknown. |
 | `PUT` | `/api/engines/{name}/envs` | Body `{"envs": {"KEY": "value"}}`; `null` or `""` clears a key. Returns the same shape as the GET. `400` on unknown keys, `422` on a malformed body. |
-| `GET` | `/api/engines/{name}/metrics` | `{ "name", "requests", "ok", "errors", "rate_limited", "cache_hits", "avg_latency_s", "last_error" }` — per-process counters. |
+| `GET` | `/api/engines/{name}/metrics` | `{ "name", "requests", "ok", "errors", "rate_limited", "cache_hits", "avg_latency_s", "last_error" }` — aggregated across the API process and parallel worker processes (workers flush a PID-scoped snapshot at chunk end; `PDF2ZH_METRICS_DIR` overrides the shared directory). |
 | `POST` | `/api/engines/{name}/test` | Always `200`: `{ "ok": true, "engine", "latency_ms", "sample" }` or `{ "ok": false, "engine", "latency_ms", "error" }`. Performs one real uncached translation with the saved credentials. |
 
 #### Translation throttling
@@ -170,14 +170,18 @@ curl -X PUT http://127.0.0.1:11009/api/engines/google/envs \
 
 #### Cache maintenance
 
-The translation cache (SQLite, `~/.cache/pdf2zh/cache.v1.db`) has no automatic
-eviction; these endpoints let a client inspect and trim it.
+The translation cache (SQLite, `~/.cache/pdf2zh/cache.v1.db`) keeps the newest
+hash-keyed rows automatically (`PDF2ZH_CACHE_MAX_ROWS`, default 200000) and also
+reads through legacy full-text rows (promoting a hit into the hash-keyed table).
+These endpoints let a client inspect, migrate, trim and vacuum it:
 
 | Method | Path | Description |
 |---|---|---|
-| `GET` | `/api/cache/stats` | `{ "db_path", "rows", "size_bytes", "size_mb", "memo_entries" }`. |
-| `POST` | `/api/cache/prune` | Body `{"max_rows": 200000, "vacuum": false}` (both optional). Keeps the newest `max_rows` rows; `vacuum: true` also returns disk space (slow on large DBs). Returns `{ "deleted", "vacuum", "before", "after" }`. `400` on a non-integer or out-of-range `max_rows`. |
-| `DELETE` | `/api/cache` | Clears the translation cache and file-hash records (generated PDFs are untouched). Returns `{ "deleted", "before", "after" }`. |
+| `GET` | `/api/cache/stats` | `{ "db_path", "rows", "legacy_rows_estimate", "size_bytes", "size_mb", "memo_entries" }` — `rows` is the hash-keyed cache; the legacy table is estimated from `max(id)` (an exact `COUNT(*)` on a multi-GB table is too slow). |
+| `POST` | `/api/cache/prune` | Body `{"max_rows": 200000, "vacuum": false, "include_legacy": true}` (all optional). Keeps the newest `max_rows` rows; `vacuum: true` also returns disk space (slow on large DBs). Returns `{ "deleted", "deleted_v2", "deleted_legacy", "vacuum", "before", "after" }`. `400` on a non-integer or out-of-range `max_rows`. |
+| `DELETE` | `/api/cache` | Clears both cache generations and file-hash records (generated PDFs are untouched). Returns `{ "deleted", "before", "after" }`. |
+| `POST` | `/api/cache/migrate` | Body `{"batch": 2000}` (optional). Starts a background copy of legacy rows into the hash-keyed table (idempotent, does not delete the legacy rows; uses native `INSERT OR IGNORE` executemany; progress is persisted to `cache_migrate.json` next to the cache DB and resumes from `last_id` after a restart). Returns `{ "started": true }` or `{ "started": false, "reason": "already running" }`. |
+| `GET` | `/api/cache/migrate` | `{ "running", "done", "error", "copied", "scanned", "last_id" }` (falls back to the persisted state when idle). |
 
 ### <h3 id="api-http-tasks">Tasks</h3>
 

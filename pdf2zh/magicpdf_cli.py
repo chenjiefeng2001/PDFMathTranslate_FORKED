@@ -1444,7 +1444,12 @@ def run_magicpdf_main(
                             translation_changed += 1
                 return results
 
-            translate_with_tracking.translate_batch = translate_batch_with_tracking
+            # 只有真正支持批量语义的引擎才挂 translate_batch：默认逐条实现
+            # （BaseTranslator.translate_batch）若被当成原生批量，动态打包层
+            # 会跳过“分隔符合并”，请求数不降反把并发调用串行化。
+            if getattr(translator, "supports_native_batch", False):
+                translate_with_tracking.translate_batch = translate_batch_with_tracking
+                translate_with_tracking.supports_native_batch = True
 
             stats = translate_document(
                 doc,

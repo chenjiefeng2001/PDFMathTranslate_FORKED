@@ -65,6 +65,10 @@ def parse_engine_chain(primary: str, extra: str = "") -> List[str]:
 class FailoverTranslator:
     """多引擎门面：接口与调用方实际用到的 ``BaseTranslator`` 子集一致。"""
 
+    #: 本类实现了真正的批量入口（原生批量优先，否则分隔符合并成一次请求），
+    #: 批处理层的 ``_flush_batch`` 可以安全地优先调用 ``translate_batch``。
+    supports_native_batch = True
+
     def __init__(
         self,
         specs: List[str],
@@ -191,8 +195,69 @@ class FailoverTranslator:
         return self.translate(text)
 
     def translate_batch(self, texts: list[str]) -> list[str]:
-        """批量翻译：逐条走故障转移（单条失败会自动切到下一个引擎）。"""
-        return [self.translate(text) for text in texts]
+        """批量翻译：优先使用当前可用引擎的原生批量，否则分隔符合并一次请求。
+
+        不能退化成 ``[self.translate(t) for t in texts]``：那会让批处理层误以为
+        原生批量可用（``supports_native_batch = True``）却实际逐条发包，既没有
+        省请求又把并行调用串行化。原生批量失败时标记该引擎冷却并尝试下一个；
+        非原生引擎走强分隔符合并，还原失败再逐条回退，语义与 ``translate`` 一致。
+        """
+        items = list(texts or [])
+        if not items:
+            return []
+        if len(items) == 1:
+            return [self.translate(items[0])]
+
+        for spec in self._specs:
+            if _in_cooldown(spec):
+                continue
+            try:
+                inst = self._get(spec)
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException as exc:  # noqa: BLE001 -- 构造失败按引擎失败处理
+                logger.warning(
+                    "engine %s failed to construct (%s); trying next",
+                    spec,
+                    type(exc).__name__,
+                )
+                _mark_cooldown(spec)
+                continue
+
+            if getattr(inst, "supports_native_batch", False):
+                try:
+                    out = inst.translate_batch(items)
+                    if len(out) == len(items) and all(str(x).strip() for x in out):
+                        self._used = spec
+                        return [str(x) for x in out]
+                    raise ValueError("native batch returned incomplete result")
+                except (KeyboardInterrupt, SystemExit):
+                    raise
+                except BaseException as exc:  # noqa: BLE001 -- 转移前记下原因
+                    logger.warning(
+                        "engine %s native batch failed (%s); trying next",
+                        spec,
+                        exc,
+                    )
+                    _mark_cooldown(spec)
+                    continue
+
+            # 非原生引擎：把整批拼成一次请求，经完整故障转移链翻译。
+            from pdf2zh.v3.paragraph_batch import PARA_BATCH_SEP
+
+            joined = PARA_BATCH_SEP.join(items)
+            try:
+                result = self.translate(joined)
+                parts = str(result or "").split(PARA_BATCH_SEP)
+                if len(parts) == len(items) and all(p.strip() for p in parts):
+                    return parts
+            except (KeyboardInterrupt, SystemExit):
+                raise
+            except BaseException:  # noqa: BLE001 -- 还原失败逐条回退
+                pass
+            return [self.translate(item) for item in items]
+
+        return [self.translate(item) for item in items]
 
     def __str__(self) -> str:
         return "failover(" + " -> ".join(self._specs) + ")"

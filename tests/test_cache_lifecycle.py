@@ -33,9 +33,9 @@ def test_memo_serves_repeated_reads_without_sqlite(cache_mod):
     c = _fill(cache_mod, 3)
     assert c.get("text-1") == "译文-1"
 
-    # 直接从库里删掉：只有 LRU 命中才能再拿到
-    cache_mod._TranslationCache.delete().where(
-        cache_mod._TranslationCache.original_text == "text-1"
+    # 直接从 v2 库里删掉：只有 LRU 命中才能再拿到
+    cache_mod._TranslationCacheV2.delete().where(
+        cache_mod._TranslationCacheV2.text_hash == cache_mod._text_hash("text-1")
     ).execute()
     assert c.get("text-1") == "译文-1", "LRU 命中不该再查 SQLite"
 
@@ -58,12 +58,12 @@ def test_prune_keeps_the_newest_rows(cache_mod):
     assert result["after"]["rows"] == 4
     assert result["deleted"] >= 6
     remaining = [
-        r.original_text
-        for r in cache_mod._TranslationCache.select().order_by(
-            cache_mod._TranslationCache.id
+        r.translation
+        for r in cache_mod._TranslationCacheV2.select().order_by(
+            cache_mod._TranslationCacheV2.id
         )
     ]
-    assert remaining[-1] == "text-9", remaining
+    assert remaining[-1] == "译文-9", remaining
 
 
 def test_prune_zero_keeps_nothing(cache_mod):
@@ -88,14 +88,14 @@ def test_automatic_retention_bounds_growth(cache_mod, monkeypatch):
 
     _fill(cache_mod, 10)
 
-    remaining = cache_mod._TranslationCache.select().count()
+    remaining = cache_mod._TranslationCacheV2.select().count()
     assert remaining <= 5, f"缓存没有被自动淘汰：{remaining} 行"
     newest = (
-        cache_mod._TranslationCache.select()
-        .order_by(cache_mod._TranslationCache.id.desc())
+        cache_mod._TranslationCacheV2.select()
+        .order_by(cache_mod._TranslationCacheV2.id.desc())
         .first()
     )
-    assert newest.original_text == "text-9", "应保留最新的行"
+    assert newest.translation == "译文-9", "应保留最新的行"
 
 
 def test_retention_can_be_disabled(cache_mod, monkeypatch):
@@ -104,22 +104,125 @@ def test_retention_can_be_disabled(cache_mod, monkeypatch):
 
     _fill(cache_mod, 10)
 
-    assert cache_mod._TranslationCache.select().count() >= 10
+    assert cache_mod._TranslationCacheV2.select().count() >= 10
 
 
 def test_writes_are_batched_until_flush(cache_mod):
     """每段一次 commit 会在大库 + 多 worker 下争锁；攒批提交后一次性落盘。"""
     cache_mod.flush_translation_cache()
-    before = cache_mod._TranslationCache.select().count()
+    before = cache_mod._TranslationCacheV2.select().count()
     c = cache_mod.TranslationCache("batch-test", {})
     for i in range(3):
         c.set(f"pending-{i}", f"待写-{i}")
 
-    assert cache_mod._TranslationCache.select().count() == before, "写入没有攒批"
+    assert cache_mod._TranslationCacheV2.select().count() == before, "写入没有攒批"
 
     written = cache_mod.flush_translation_cache()
     assert written >= 3
-    assert cache_mod._TranslationCache.select().count() >= before + 3
+    assert cache_mod._TranslationCacheV2.select().count() >= before + 3
+
+
+def test_legacy_rows_are_read_through_and_promoted(cache_mod):
+    """老库命中后回填 v2：旧库从此只减不增，同时不丢已有缓存。"""
+    cache_mod.flush_translation_cache()
+    cache_mod._TranslationCache.create(
+        translate_engine="lifecycle-test",
+        translate_engine_params='{"t": 1}',
+        original_text="legacy-text",
+        translation="旧译文",
+    )
+    c = cache_mod.TranslationCache("lifecycle-test", {"t": 1})
+    assert c.get("legacy-text") == "旧译文"
+
+    promoted = (
+        cache_mod._TranslationCacheV2.select()
+        .where(
+            cache_mod._TranslationCacheV2.text_hash
+            == cache_mod._text_hash("legacy-text")
+        )
+        .count()
+    )
+    assert promoted == 1, "v1 命中没有回填 v2"
+
+
+def test_migrate_legacy_cache_is_idempotent(cache_mod):
+    cache_mod.flush_translation_cache()
+    for i in range(5):
+        cache_mod._TranslationCache.create(
+            translate_engine="migration-test",
+            translate_engine_params="{}",
+            original_text=f"legacy-{i}",
+            translation=f"旧-{i}",
+        )
+
+    partial = cache_mod.migrate_legacy_cache(batch=2, max_batches=1)
+    assert partial["done"] is False, "max_batches 限制没有生效"
+
+    result = cache_mod.migrate_legacy_cache(batch=2)
+    assert result["copied"] >= 5
+    assert result["done"] is True
+
+    again = cache_mod.migrate_legacy_cache(batch=2)
+    assert again["copied"] == result["copied"], "重跑必须幂等（ON CONFLICT IGNORE）"
+    assert (
+        cache_mod._TranslationCacheV2.select()
+        .where(cache_mod._TranslationCacheV2.translate_engine == "migration-test")
+        .count()
+        == 5
+    )
+
+
+def test_migrate_resumes_from_start_id(cache_mod):
+    """进度持久化：从 last_id 续跑时不再扫描已迁移的前缀。"""
+    cache_mod.flush_translation_cache()
+    for i in range(6):
+        cache_mod._TranslationCache.create(
+            translate_engine="resume-test",
+            translate_engine_params="{}",
+            original_text=f"resume-{i}",
+            translation=f"续-{i}",
+        )
+    ids = [
+        r.id
+        for r in cache_mod._TranslationCache.select()
+        .where(cache_mod._TranslationCache.translate_engine == "resume-test")
+        .order_by(cache_mod._TranslationCache.id)
+    ]
+    result = cache_mod.migrate_legacy_cache(batch=2, start_id=ids[3])
+    assert result["scanned"] == 2, result  # id > ids[3]：只扫描后两行
+    assert result["copied"] >= 2
+    assert result["last_id"] == ids[-1]
+
+
+def test_empty_legacy_table_is_skipped_after_probe(cache_mod, monkeypatch):
+    """空旧库探测为真后，v2 miss 不再多打一次 legacy 全文索引查询。"""
+    cache_mod._reset_legacy_probe(True)
+    calls = []
+
+    def fake_legacy_get(cls, **kwargs):
+        calls.append(kwargs)
+        return None
+
+    monkeypatch.setattr(
+        cache_mod._TranslationCache,
+        "get_or_none",
+        classmethod(fake_legacy_get),
+    )
+    c = cache_mod.TranslationCache("skip-legacy-test", {})
+    assert c.get("missing") is None
+    assert calls == [], "空旧库时仍查询了 legacy 表"
+
+    cache_mod._reset_legacy_probe(False)
+    assert c.get("missing") is None
+    assert len(calls) == 1, "旧库非空时读穿路径必须恢复"
+
+
+def test_prune_vacuum_reclaims_space(cache_mod):
+    _fill(cache_mod, 5)
+    result = cache_mod.prune_translation_cache(max_rows=1, vacuum=True)
+    assert result["vacuum"] is True
+    assert result["after"]["rows"] == 1
+    assert result["after"]["size_bytes"] > 0
 
 
 def test_tests_never_touch_the_real_user_cache():
