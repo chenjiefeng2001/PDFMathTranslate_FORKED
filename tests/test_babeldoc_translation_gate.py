@@ -173,7 +173,9 @@ def test_gate_passes_when_some_segments_succeeded():
 
 def test_gate_rejects_zero_success_rate_limited_run(monkeypatch):
     monkeypatch.setenv("PDF2ZH_BABELDOC_RATE_LIMIT_ABORT", "10")
-    wrapper = make_babeldoc_translator(_Inner(_rate_limited(), _rate_limited()), "en", "zh")
+    wrapper = make_babeldoc_translator(
+        _Inner(_rate_limited(), _rate_limited()), "en", "zh"
+    )
     for _ in range(2):
         with pytest.raises(TranslationRateLimitError):
             wrapper.translate("a")

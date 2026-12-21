@@ -111,7 +111,9 @@ def translate_toc_entries(
     to_translate: list[str] = []
     split_results: list[tuple[str, str]] = []
     for raw in entries or []:
-        title = (raw.get("title") if isinstance(raw, dict) else getattr(raw, "title", "")) or ""
+        title = (
+            raw.get("title") if isinstance(raw, dict) else getattr(raw, "title", "")
+        ) or ""
         number, title_only = _entry_translation_split(title)
         split_results.append((number, title_only))
         if title_only and translate_fn is not None:
