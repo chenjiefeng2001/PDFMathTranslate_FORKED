@@ -49,9 +49,12 @@ class RenderCommand:
     width: float = 0.0
     level: int = 0
     bbox: tuple[float, float, float, float] = (0.0, 0.0, 0.0, 0.0)
+    #: Optional settled font size (TOC adaptive SHRINK carries the reduced
+    #: size here so the host renderer draws at the laid-out size).
+    font_size: float = 0.0
 
     def to_dict(self) -> dict:
-        return {
+        out = {
             "kind": self.kind,
             "text": self.text,
             "x": round(self.x, 1),
@@ -59,6 +62,9 @@ class RenderCommand:
             "width": round(self.width, 1),
             "level": self.level,
         }
+        if self.font_size and self.font_size > 0:
+            out["font_size"] = round(float(self.font_size), 2)
+        return out
 
 
 def _layout_lines(

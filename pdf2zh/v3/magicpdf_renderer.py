@@ -265,6 +265,131 @@ def _entry_text(entry: dict) -> str:
     return text or ""
 
 
+def _wrap_text_lines(
+    text: str,
+    max_w: float,
+    effective_font: str,
+    fs: float,
+) -> list[str]:
+    """Greedy wrap used by ``_insert_text_wrapped`` (pure layout, no drawing).
+
+    Kept as a module-level helper so :func:`_entry_extent` can predict the
+    **exact same** lines the renderer will draw for a wrapped/legacy block.
+    """
+    import pymupdf
+
+    def _width(s: str) -> float:
+        if effective_font in ("helv", "cour"):
+            return pymupdf.get_text_length(s, fontsize=fs, fontname=effective_font)
+        # CJK 内置字体（china-ss）对全角/拉丁均近似 1em 等宽，逐字符估算。
+        return len(s) * fs
+
+    lines: list[str] = []
+    cur = ""
+
+    def _flush() -> None:
+        nonlocal cur
+        if cur:
+            lines.append(cur)
+            cur = ""
+
+    def _add_piece(piece: str) -> None:
+        nonlocal cur
+        for ch in piece:
+            trial = f"{cur}{ch}"
+            if cur and _width(trial) > max_w:
+                _flush()
+                cur = ch
+            else:
+                cur = trial
+
+    for para in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        pending_space = False
+        for tok in _wrap_tokens(para):
+            if tok == " ":
+                pending_space = True
+                continue
+            sep = " " if (cur and pending_space) else ""
+            pending_space = False
+            if cur and _width(f"{cur}{sep}{tok}") > max_w:
+                _flush()
+                sep = ""
+            _add_piece(f"{sep}{tok}")
+        _flush()
+    return lines
+
+
+def _wrap_stack_height(n_lines: int, fs: float) -> float:
+    """Height consumed by ``n_lines`` at ``fs`` (baseline anchor at top)."""
+    return fs * 0.85 + max(0, n_lines - 1) * fs * _WRAP_LINE_HEIGHT
+
+
+def _plan_wrapped_layout(
+    text: str,
+    max_w: float,
+    box_h: float,
+    font_size: float,
+    effective_font: str,
+    degenerate: bool = False,
+) -> dict:
+    """Predict the settled (lines, draw_fs) of the legacy wrapped renderer.
+
+    This is the single source of truth shared by ``_insert_text_wrapped`` and
+    ``_entry_extent``: shrink ladder, deep shrink, best-effort and the
+    degenerate-box special case all happen here.  No drawing / stats mutation.
+    """
+    original_fs = float(font_size)
+    draw_fs = original_fs
+    lines = _wrap_text_lines(text, max_w, effective_font, draw_fs)
+    mode: Optional[str] = None
+
+    if _wrap_stack_height(len(lines), draw_fs) > box_h:
+        for scale in _WRAP_SHRINK_STEPS:
+            if scale >= 1.0:
+                continue
+            candidate = original_fs * scale
+            cand_lines = _wrap_text_lines(text, max_w, effective_font, candidate)
+            if _wrap_stack_height(len(cand_lines), candidate) <= box_h:
+                draw_fs = candidate
+                lines = cand_lines
+                mode = "fit_shrunk"
+                break
+
+    if (
+        _wrap_stack_height(len(lines), draw_fs) > box_h
+        and not degenerate
+        and max_w != float("inf")
+    ):
+        best_fs: Optional[float] = None
+        found = False
+        exhausted = False
+        for scale in _WRAP_DEEP_SHRINK_STEPS:
+            candidate = original_fs * scale
+            if candidate < _WRAP_MIN_FONT_SIZE:
+                break
+            best_fs = candidate
+            cand_lines = _wrap_text_lines(text, max_w, effective_font, candidate)
+            if _wrap_stack_height(len(cand_lines), candidate) <= box_h:
+                draw_fs = candidate
+                lines = cand_lines
+                mode = "fit_shrunk_deep"
+                found = True
+                break
+        else:
+            exhausted = True
+        if not found and exhausted and best_fs is not None:
+            draw_fs = best_fs
+            lines = _wrap_text_lines(text, max_w, effective_font, best_fs)
+            mode = "fit_shrunk_best_effort"
+
+    return {
+        "draw_fs": draw_fs,
+        "lines": lines,
+        "shrink_mode": mode,
+        "stack_height": _wrap_stack_height(len(lines), draw_fs),
+    }
+
+
 def _insert_text_wrapped(
     page: Any,
     rect: Any,
@@ -314,152 +439,50 @@ def _insert_text_wrapped(
     box_h = max(1e-6, float(rect.y1) - float(rect.y0))
     top = float(rect.y0)
     degenerate = box_h <= _WRAP_DEGENERATE_BOX_PT
-    import pymupdf
 
     # pymupdf 内置 CJK 字体对拉丁字符的 advance 偏宽，提取文本时会在字符间
     # 插入多余空格（"x = a" → "x  =  a"）。纯拉丁行回退默认字体（helv），
     # 既保证提取保真；含 CJK 的行仍用中文字体保证显示。
-    effective_font = fontname or "helv"
-    if effective_font == "china-ss" and all(ord(ch) < 0x2E80 for ch in text):
-        effective_font = "helv"
-
-    def _layout(fs: float) -> list[str]:
-        def _width(s: str) -> float:
-            if effective_font in ("helv", "cour"):
-                return pymupdf.get_text_length(s, fontsize=fs, fontname=effective_font)
-            # CJK 内置字体（china-ss）对全角/拉丁均近似 1em 等宽，逐字符估算。
-            # 全角标点（，。、）同样按 1em 计，所以逐字符求和对它们同样成立。
-            return len(s) * fs
-
-        lines: list[str] = []
-        cur = ""
-
-        def _flush() -> None:
-            nonlocal cur
-            if cur:
-                lines.append(cur)
-                cur = ""
-
-        def _add_piece(piece: str) -> None:
-            """把 ``piece`` 接到当前行，放不下就换行。
-
-            ``piece`` 不是以空格分隔的长词，但**可能本身就宽于整行**
-            （无空格 CJK、URL、公式），所以内部还要按字符再切一刀 ——
-            实测 244 字无空格中文整段宽 1867pt，是框宽的 5.5 倍。
-            """
-            nonlocal cur
-            for ch in piece:
-                trial = f"{cur}{ch}"
-                if cur and _width(trial) > max_w:
-                    _flush()
-                    cur = ch
-                else:
-                    cur = trial
-
-        # 译文里的段落换行必须在这里**当硬换行处理**。以前它们被原样透传给
-        # :func:`_draw_line` → pymupdf ``insert_text``，而后者会把 ``\n`` 解释成
-        # 一次换行：在本行之下额外画出一行，而它的位置正好压在「按框宽正常换行
-        # 得到的下一行」上 —— 实测 mp2e p23 的三对叠印纵向只差 0.91pt，肉眼是重影。
-        # 附带的第二个 bug：``\n`` 被当普通字符参与 ``_width()``，宽度也算错。
-        for para in text.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-            pending_space = False
-            for tok in _wrap_tokens(para):
-                if tok == " ":
-                    # 空格只是「可断点」的标记：真正加不加要看下一个词放不放得下。
-                    # 直接写入会把行尾留下一个尾随空格，而它在换行处本就该丢掉。
-                    pending_space = True
-                    continue
-                sep = " " if (cur and pending_space) else ""
-                pending_space = False
-                if cur and _width(f"{cur}{sep}{tok}") > max_w:
-                    # 断在词间。此处**不能**把断点那个空格留在行尾：画出来行末会多一
-                    # 个空隙，PDF 提取也会多出一个空格。空格只作为「可断点」标记
-                    # （见上面的 pending_space），真正的写入发生在下一轮，所以这里
-                    # 无需也不能再补一刀 —— 早期版本补了，结果与「不过滤行尾空格」
-                    # 完全等价：那一轮 pending_space 已经被 sep 消耗掉了。
-                    _flush()
-                    sep = ""
-                # 一律走 _add_piece —— 它会在必要时按字符再切。
-                # 直接 `cur = tok` 会让「首个 token 就宽于整行」的情况（实测里
-                # 244 字无空格中文正是如此）绕过字符级切分，重新退化成单行 + 裁剪。
-                _add_piece(f"{sep}{tok}")
-            # 段末强制断行：否则下一段的第一个 token 会接在本行尾巴上。
-            _flush()
-        return lines
-
-    def _stack_height(n_lines: int, fs: float) -> float:
-        # 首行基线在 top + 0.85em，末行基线再下移 (n-1) 个行距
-        return fs * 0.85 + max(0, n_lines - 1) * fs * _WRAP_LINE_HEIGHT
-
-    draw_fs = float(font_size)
-    lines = _layout(draw_fs)
-    if _stack_height(len(lines), draw_fs) > box_h:
-        for scale in _WRAP_SHRINK_STEPS:
-            if scale >= 1.0:
-                continue
-            candidate = float(font_size) * scale
-            if _stack_height(len(_layout(candidate)), candidate) <= box_h:
-                draw_fs = candidate
-                lines = _layout(candidate)
-                stats["fit_shrunk"] = stats.get("fit_shrunk", 0) + 1
-                logger.debug(
-                    "[magicpdf] wrapped block shrunk %.2f -> %.2f to fit %d line(s) "
-                    "in %.1fpt",
-                    float(font_size),
-                    draw_fs,
-                    len(lines),
-                    box_h,
-                )
-                break
-
-    # ------------------------------------------------------------------ P1
-    # 常规阶梯走完仍装不下时**不丢行**。先试深缩：允许字变小，但必须留在原框内 ——
-    # 这样不产生任何新叠印，比扩框更安全。
-    if (
-        _stack_height(len(lines), draw_fs) > box_h
-        and not degenerate
-        and max_w != float("inf")
-    ):
-        best_fs: Optional[float] = None
-        for scale in _WRAP_DEEP_SHRINK_STEPS:
-            candidate = float(font_size) * scale
-            if candidate < _WRAP_MIN_FONT_SIZE:
-                break
-            best_fs = candidate
-            if _stack_height(len(_layout(candidate)), candidate) <= box_h:
-                draw_fs = candidate
-                lines = _layout(candidate)
-                stats["fit_shrunk_deep"] = stats.get("fit_shrunk_deep", 0) + 1
-                logger.warning(
-                    "[magicpdf] block shrunk below the normal floor %.2f -> %.2fpt to "
-                    "keep all %d line(s) inside %.1fpt; it will be hard to read: %r",
-                    float(font_size),
-                    draw_fs,
-                    len(lines),
-                    box_h,
-                    text[:60],
-                )
-                break
-        else:
-            if best_fs is not None:
-                # 每一档都装不下。这时**不能**退回原始字号 —— 那样一页只画得下
-                # 开头几行，后面整段全丢。取最小候选（最接近可读下限）至少能把
-                # 最多的文字留在页内，剩下的再由下面的显式截断如实计数。
-                draw_fs = best_fs
-                lines = _layout(best_fs)
-                stats["fit_shrunk_best_effort"] = (
-                    stats.get("fit_shrunk_best_effort", 0) + 1
-                )
-                logger.warning(
-                    "[magicpdf] block needs %d line(s) at %.2fpt but its %.1fpt box "
-                    "holds none of the shrink steps; using the smallest step %.2fpt "
-                    "to preserve as much text as possible: %r",
-                    len(lines),
-                    float(font_size),
-                    box_h,
-                    best_fs,
-                    text[:60],
-                )
+    effective_font = _resolve_effect_font(text, fontname)
+    plan = _plan_wrapped_layout(
+        text, max_w, box_h, font_size, effective_font, degenerate=degenerate
+    )
+    draw_fs = float(plan["draw_fs"])
+    lines = list(plan["lines"])
+    shrink_mode = plan["shrink_mode"]
+    if shrink_mode == "fit_shrunk":
+        stats["fit_shrunk"] = stats.get("fit_shrunk", 0) + 1
+        logger.debug(
+            "[magicpdf] wrapped block shrunk %.2f -> %.2f to fit %d line(s) "
+            "in %.1fpt",
+            float(font_size),
+            draw_fs,
+            len(lines),
+            box_h,
+        )
+    elif shrink_mode == "fit_shrunk_deep":
+        stats["fit_shrunk_deep"] = stats.get("fit_shrunk_deep", 0) + 1
+        logger.warning(
+            "[magicpdf] block shrunk below the normal floor %.2f -> %.2fpt to "
+            "keep all %d line(s) inside %.1fpt; it will be hard to read: %r",
+            float(font_size),
+            draw_fs,
+            len(lines),
+            box_h,
+            text[:60],
+        )
+    elif shrink_mode == "fit_shrunk_best_effort":
+        stats["fit_shrunk_best_effort"] = stats.get("fit_shrunk_best_effort", 0) + 1
+        logger.warning(
+            "[magicpdf] block needs %d line(s) at %.2fpt but its %.1fpt box "
+            "holds none of the shrink steps; using the smallest step %.2fpt "
+            "to preserve as much text as possible: %r",
+            len(lines),
+            float(font_size),
+            box_h,
+            draw_fs,
+            text[:60],
+        )
 
     line_h = draw_fs * _WRAP_LINE_HEIGHT
     page_bottom = float(page.rect.y1) - _WRAP_EXPAND_BOTTOM_MARGIN
@@ -472,11 +495,11 @@ def _insert_text_wrapped(
     # 深缩也救不了 → 尝试向下扩框。前提：页底有余量，且溢出区不与本页其它译文块
     # 相撞。撞了就宁可溢出也不去覆盖别人的字。
     if (
-        _stack_height(len(lines), draw_fs) > box_h
+        _wrap_stack_height(len(lines), draw_fs) > box_h
         and not degenerate
         and max_w != float("inf")
     ):
-        want_bottom = top + _stack_height(len(lines), draw_fs) + draw_fs * 0.25
+        want_bottom = top + _wrap_stack_height(len(lines), draw_fs) + draw_fs * 0.25
         spill = (x, float(rect.y1), x + max_w, want_bottom)
         clear = want_bottom <= page_bottom and not any(
             _rects_overlap(spill, b) for b in (avoid or [])
@@ -558,7 +581,7 @@ def _insert_text_wrapped(
             )
 
 
-def _resolve_effect_font(text: str, fontname: Optional[str]) -> Optional[str]:
+def _resolve_effect_font(text: str, fontname: Optional[str]) -> str:
     """单行有效字体：cjk 字体对纯拉丁行回退 helv（提取保真），含 CJK 用中文字体。"""
     effective = fontname or "helv"
     if effective == "china-ss" and all(ord(ch) < 0x2E80 for ch in text):
@@ -629,6 +652,11 @@ def _occupied_translation_boxes(
     entries: Sequence[Dict[str, Any]],
     page_height: float,
     exclude_id: Optional[str] = None,
+    *,
+    use_extent: bool = False,
+    fontname: Optional[str] = "china-ss",
+    exclude_entry: Optional[Dict[str, Any]] = None,
+    has_source: bool = False,
 ) -> List[List[float]]:
     """本页其它**会被绘制**的译文块的落点框，供扩框时避让。
 
@@ -644,14 +672,37 @@ def _occupied_translation_boxes(
     """
     out: List[List[float]] = []
     for e in entries or []:
-        if exclude_id is not None and e.get("block_id") == exclude_id:
+        if exclude_entry is not None and e is exclude_entry:
             continue
-        if not _entry_text(e):
+        if (
+            exclude_entry is None
+            and exclude_id is not None
+            and e.get("block_id") == exclude_id
+        ):
+            continue
+        if use_extent:
+            if not _is_drawable_reflow_entry(e, has_source=has_source):
+                continue
+        elif not _entry_text(e):
             continue
         b = e.get("dst_box") or e.get("src_box")
         if not b or len(b) != 4:
             continue
         try:
+            if use_extent:
+                ext = _entry_extent(e, fontname=fontname)
+                if ext is not None:
+                    top, bottom = ext
+                    x0, x1 = sorted((float(b[0]), float(b[2])))
+                    out.append(
+                        [
+                            x0,
+                            float(page_height) - top,
+                            x1,
+                            float(page_height) - bottom,
+                        ]
+                    )
+                    continue
             out.append(_flip_v3_box([float(v) for v in b], page_height))
         except (TypeError, ValueError):
             continue
@@ -856,7 +907,11 @@ def _render_list_commands(
         x = float(c.get("x") or 0.0)
         y = float(c.get("y") or 0.0)
         eff = _resolve_effect_font(t, fontname)
-        _draw_line(page, t, x, page_height - y, eff, font_size, stats, "list")
+        draw_fs = font_size
+        cmd_fs = c.get("font_size")
+        if isinstance(cmd_fs, (int, float)) and cmd_fs > 0:
+            draw_fs = float(cmd_fs)
+        _draw_line(page, t, x, page_height - y, eff, draw_fs, stats, "list")
 
 
 def _render_flow_commands(
@@ -869,7 +924,7 @@ def _render_flow_commands(
     stats: Dict[str, Any],
     src_doc: Optional[Any],
     entry: Optional[dict] = None,
-) -> None:
+) -> List[Tuple[float, float, float]]:
     """Draw settled FlowText LayoutResult lines (already wrapped/positioned).
 
     Each command is a pre-laid-out line whose ``y`` is the **box-top anchor**
@@ -942,6 +997,84 @@ def _render_flow_commands(
 #: 零间隙会把"刚好贴上"也算成碰撞。
 _REFLOW_MIN_GAP = 1.0
 
+#: 两个块必须共享超过该宽度的水平条带才视为同列/可能相撞（pt）。
+#: 双栏/并排块只纵向相交、水平不重叠，不属于碰撞 —— 见 F-01 审计。
+_REFLOW_X_OVERLAP_PT = 0.5
+
+#: legacy wrapped 块的真实字形 span 相对 box-top 锚点的上下余量（em）。
+#: 渲染基线在 ``top - 0.85*fs``；PyMuPDF CJK span 顶部可达基线上方 1.0em、
+#: 底部可达基线下方 0.2~0.25em。审计按 span bbox 判重叠，估高必须覆盖它们。
+_WRAP_SPAN_TOP_MARGIN_EM = 0.15
+_WRAP_SPAN_BOTTOM_MARGIN_EM = 0.25
+
+#: 重排时视为不可移动屏障的条目 kind / payload kind。保留块永远不移动，
+#: 只作为障碍参与后续块的下推（F-02）。
+_REFLOW_PRESERVE_KINDS = frozenset(
+    {
+        "figure",
+        "image",
+        "table",
+        "formula",
+        "formula_inline",
+        "code",
+        "command",
+        "filename",
+        "identifier",
+        "preserve",
+    }
+)
+
+
+def _is_preserved_entry(entry: Dict[str, Any]) -> bool:
+    """该条目是否属于「原样保留、不可移动」的块。"""
+    if entry.get("render_fixup") == "preserve":
+        return True
+    if entry.get("render_path") == "preserve_float":
+        return True
+    kind = str(entry.get("kind") or "")
+    payload = entry.get("render_payload")
+    pkind = str(payload.get("kind") or "") if isinstance(payload, dict) else ""
+    return kind in _REFLOW_PRESERVE_KINDS or pkind in _REFLOW_PRESERVE_KINDS
+
+
+def _is_drawable_reflow_entry(
+    entry: Dict[str, Any], *, has_source: bool = False
+) -> bool:
+    """是否参与重排：会画出文字，或作为保留区域占用背景。"""
+    if _is_preserved_entry(entry):
+        return True
+    if not (_entry_text(entry) or "").strip():
+        return False
+    payload = entry.get("render_payload")
+    if not isinstance(payload, dict):
+        return True
+    pkind = payload.get("kind")
+    cmds = payload.get("commands") or []
+    if pkind == "list":
+        return bool(cmds or (entry.get("list_items") or {}).get("commands"))
+    if pkind == "toc":
+        return bool(cmds or (entry.get("toc_commands") or {}).get("commands"))
+    if pkind == "flow" and cmds:
+        return True
+    # legacy fallback with a background layer skips untranslated blocks
+    if has_source and not _is_translated_block(entry):
+        return False
+    return True
+
+
+def _entry_source_top(entry: Dict[str, Any]) -> Optional[float]:
+    """原始（source）top：排序/阅读顺序不应被 fixup 的 dst 平移改变。"""
+    for key in ("src_box", "dst_box"):
+        box = entry.get(key)
+        if not box or len(box) != 4:
+            continue
+        try:
+            return max(float(box[1]), float(box[3]))
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
 #: 下推时允许使用的页底余量（pt）。留给页脚。
 _REFLOW_BOTTOM_MARGIN = 2.0
 
@@ -956,14 +1089,17 @@ _REFLOW_BOTTOM_MARGIN = 2.0
 _REFLOW_MAX_SHIFT = 120.0
 
 
-def _entry_extent(entry: Dict[str, Any]) -> Optional[Tuple[float, float]]:
+def _entry_extent(
+    entry: Dict[str, Any], fontname: Optional[str] = "china-ss"
+) -> Optional[Tuple[float, float]]:
     """这个块**实际**占用的纵向范围（v3 坐标，y 向上）。
 
     不能用 ``dst_box``：那是源框，而译文常常比源文长（中文尤其），落笔时会超出
     源框 —— 那正是块间叠印的来源。实际占高可以直接从 payload 读出来：
 
     - flow/list/toc：每条命令自带该行的绝对 ``y``，最高行是块顶、最低行是块底；
-    - wrapped/legacy：没有预排命令，按「框顶 − 行数 × 行高」估算。
+    - wrapped/legacy：没有预排命令，必须与 ``_insert_text_wrapped`` 用同一套
+      shrink 阶梯 + 同样的基线/字形余量预测真实绘制范围（F-04）。
 
     Returns:
         ``(top, bottom)``；几何不可用时返回 ``None``（调用方按原样处理）。
@@ -987,9 +1123,7 @@ def _entry_extent(entry: Dict[str, Any]) -> Optional[Tuple[float, float]]:
         if isinstance(y, (int, float)):
             ys.append(float(y))
     if ys:
-        top = max(ys)
-        bottom = min(ys)
-        # 末行基线之下还有下伸部；用行高补一个字的余量（保守，宁可多留空）
+        pkind = payload.get("kind")
         fs = 0.0
         try:
             fs = float(payload.get("font_size") or entry.get("font_size") or 0.0)
@@ -997,127 +1131,180 @@ def _entry_extent(entry: Dict[str, Any]) -> Optional[Tuple[float, float]]:
             fs = 0.0
         if fs <= 0:
             fs = _DEFAULT_FONT_SIZE
+        if pkind in ("list", "toc"):
+            # list/toc command y is a baseline drawn at ``page_height - y``
+            # (insert_text baseline), not a box-top anchor.  Use realistic
+            # ink extents so tightly-pitched TOC lines are not all treated as
+            # collisions while wrapped title lines still push followers down.
+            tops: List[float] = []
+            bottoms: List[float] = []
+            for cmd in payload.get("commands") or []:
+                if not isinstance(cmd, dict):
+                    continue
+                y = cmd.get("y")
+                if not isinstance(y, (int, float)):
+                    continue
+                cfs = cmd.get("font_size")
+                try:
+                    cfs = float(cfs) if cfs else fs
+                except (TypeError, ValueError):
+                    cfs = fs
+                if cfs <= 0:
+                    cfs = fs
+                tops.append(float(y) + cfs * 0.75)
+                bottoms.append(float(y) - cfs * 0.15)
+            if tops and bottoms:
+                return max(tops), min(bottoms)
+        top = max(ys)
+        bottom = min(ys)
+        # 末行基线之下还有下伸部；用行高补一个字的余量（保守，宁可多留空）
         return top, bottom - fs
 
-    # wrapped / legacy：按行数估算。行数来自 payload.lines，拿不到就当单行。
-    lines = payload.get("lines") or []
-    n = len(lines) if lines else max(1, entry.get("line_count") or 1)
     try:
         fs = float(payload.get("font_size") or entry.get("font_size") or 0.0)
     except (TypeError, ValueError):
         fs = 0.0
     if fs <= 0:
         fs = _DEFAULT_FONT_SIZE
-    return by1, by0 - max(0, n - 1) * fs * _WRAP_LINE_HEIGHT
+
+    text = _entry_text(entry)
+    width = bx1 - bx0
+    height = by1 - by0
+    if not (text or "").strip():
+        # 无文字保留区域（如 figure）：按声明框作为障碍，不做字体预测。
+        return by1, by0
+
+    max_w = width if width > 0.0 else float("inf")
+    degenerate = height <= _WRAP_DEGENERATE_BOX_PT
+    effective_font = _resolve_effect_font(text, fontname)
+    plan = _plan_wrapped_layout(
+        text, max_w, height, fs, effective_font, degenerate=degenerate
+    )
+    draw_fs = float(plan["draw_fs"])
+    n_lines = len(plan["lines"])
+    if degenerate:
+        n_lines = min(n_lines, 1)
+    top = by1 + _WRAP_SPAN_TOP_MARGIN_EM * draw_fs
+    if float(plan["stack_height"]) > height + 1e-6:
+        # Block cannot fit its declared box even after the shrink ladder; the
+        # renderer will decide expand-vs-overflow using its own avoid list.
+        # Reflow must not pre-empt that decision by moving the neighbour away
+        # (the avoid/neighbour contract is covered by test_wrap_no_drop).
+        return top, by0
+    baseline = by1 - draw_fs * 0.85
+    bottom = (
+        baseline
+        - max(0, n_lines - 1) * draw_fs * _WRAP_LINE_HEIGHT
+        - _WRAP_SPAN_BOTTOM_MARGIN_EM * draw_fs
+    )
+    return top, bottom
 
 
 def _reflow_page_entries(
     entries: Sequence[Dict[str, Any]],
     page_height: float,
     stats: Optional[Dict[str, Any]] = None,
+    *,
+    fontname: Optional[str] = "china-ss",
+    has_source: bool = False,
 ) -> List[Dict[str, Any]]:
     """页级纵向重排：把撞上前一块的译文**往下推**，而不是让它压上去。
 
-    为什么需要
-    ----------
-    每个块都按源框独立排版，源框之间的纵向关系被原样继承。但译文常常比源文长 ——
-    中文尤其如此 —— 一旦某块排得比源框高，它就会伸进下一个块的地盘。实测 mp2e
-    page 15 上两个相邻正文块（9.96pt 与 9.46pt）纵向只错开 2.3pt 就压在一起。
+    修复后的求解规则（对应审计 F-01～F-05）：
 
-    两种可选做法里，本函数选了「下推后继块」而不是「调小全局行距」：
-
-    - 全局行距是**观感政策**。``pdf2zh/converter.py`` 有意按语言取值（zh 1.4 /
-      en 1.2），把 CJK 行距压到源实测的 1.21 会让中文明显偏挤，而且会改动每一页。
-    - 下推只影响**真的撞上了**的地方，正常段落的排版一点不变。
-
-    做法：按顶边从上到下扫描，维护一个"当前最低可用下沿"；某块的实际下沿越过它就
-    整块下移，并让这个下移**级联**给后续所有块。
-
-    安全边界
-    --------
-    - 下移有上限（:data:`_REFLOW_MAX_SHIFT`），病态块不会把整页内容推出页面；
-    - 推不动时**如实计数并告警**，绝不静默压上去；
-    - 只改纵向，横向几何一概不动；
-    - 返回新列表，不改调用方的原始 ``plan``（诊断脚本要能拿原样再跑一次对照）。
-
-    Args:
-        entries: 该页的渲染条目。
-        page_height: 页高（pt），v3 坐标下 y 的上限。
-        stats: 统计字典，可选。
-
-    Returns:
-        重排后的条目列表（未发生位移的条目按原样返回）。
+    - 只有**会被绘制且允许移动**的块参与移动；``preserve_float`` / ``preserve``
+      块是不可移动障碍，空文本块完全忽略；
+    - 碰撞必须同时满足**水平重叠**与纵向侵入（不同栏/并排块不算碰撞）；
+    - 求解顺序按**源几何顶边**（原阅读顺序），不被 fixup 的 dst 平移改变；
+    - 移动量受页底 margin 与 ``_REFLOW_MAX_SHIFT`` 双重约束；**任何**未清掉的
+      碰撞都显式计入 ``reflow_shift_clamped`` / ``reflow_unresolved_blocks``；
+    - 只改纵向；返回新列表，不改调用方原始 plan。
     """
     stats = stats if stats is not None else {}
-    measurable = [e for e in entries if _entry_extent(e) is not None]
-    if len(measurable) < 2:
+    extents: Dict[int, Tuple[float, float]] = {}
+    for idx, entry in enumerate(entries):
+        if not _is_drawable_reflow_entry(entry, has_source=has_source):
+            continue
+        ext = _entry_extent(entry, fontname=fontname)
+        if ext is not None:
+            extents[idx] = ext
+    if len(extents) < 2:
         return list(entries)
 
-    order = sorted(
-        range(len(entries)),
-        key=lambda i: (_entry_extent(entries[i]) or (0.0, 0.0))[0],
-        reverse=True,
-    )
-    # v3 是 **y 向上**：页底在 ``y≈0``，页顶在 ``y≈page_height``。所以"不许推到页
-    # 外"是**下沿**不得低于 ``floor``，即 floor 要取页底那一侧。
-    #
-    #: 这里曾经写成 ``page_height - _REFLOW_BOTTOM_MARGIN``（≈664，也就是页顶），
-    #: 于是夹取条件对几乎所有块恒成立、``delta`` 被算成负数、**整轮一个块都没推**，
-    #: 而"没推"看起来像"没问题" —— 我据此差点又一次把失效当成结论。
+    def _src_key(i: int) -> float:
+        st = _entry_source_top(entries[i])
+        return st if st is not None else extents[i][0]
+
+    # stable sort: ties keep plan/reading order
+    order = sorted(extents.keys(), key=lambda i: -_src_key(i))
+    # v3 y-up: page bottom is floor; "down" = decreasing y.
     floor = _REFLOW_BOTTOM_MARGIN
     out = list(entries)
-    limit: Optional[float] = None
+    placed: List[Dict[str, float]] = []
     shifted = 0
     clamped = 0
+    unresolved = 0
     for i in order:
-        ext = _entry_extent(entries[i])
-        if ext is None:
-            continue
-        top, bottom = ext
-        delta = 0.0
-        if limit is not None:
-            # 关键：比的是**顶边**。前一块的下沿是 ``limit``，本块顶边一旦高于
-            # ``limit - gap``，说明它顶进了前一块已占用的区域。
-            #
-            #: 曾经写成 ``bottom < limit - gap``（比下沿），结果 p15_7 占
-            #: 521.5~584、p15_0 占 531.2~583 明明严重交错，却判成"不撞"，
-            #: 整页一个块都没推 —— 而且因为"没推"看起来像"没问题"，差点当成结论。
-            need_top = limit - _REFLOW_MIN_GAP
+        entry = entries[i]
+        top, bottom = extents[i]
+        box = entry.get("dst_box") or entry.get("src_box")
+        try:
+            x0, x1 = sorted((float(box[0]), float(box[2])))
+        except (TypeError, ValueError, IndexError):
+            x0 = x1 = 0.0
+
+        required = 0.0
+        for p in placed:
+            if min(x1, p["x1"]) - max(x0, p["x0"]) <= _REFLOW_X_OVERLAP_PT:
+                continue  # different column / side-by-side: never a collision
+            need_top = p["bottom"] - _REFLOW_MIN_GAP
             if top > need_top:
-                delta = top - need_top
-                # 不能推到页外：块高固定，下沿 ``limit`` 会跟着一起降
-                if need_top - (top - bottom) < floor:
-                    delta = top - (floor + (top - bottom))
-                if delta > _REFLOW_MAX_SHIFT:
-                    delta = _REFLOW_MAX_SHIFT
-                    clamped += 1
-        if delta <= 0.01:
-            limit = bottom if limit is None else min(limit, bottom)
-            continue
-        out[i] = _shift_entry_down(out[i], delta)
-        shifted += 1
-        new_ext = _entry_extent(out[i])
-        new_bottom = new_ext[1] if new_ext is not None else bottom - delta
-        limit = new_bottom if limit is None else min(limit, new_bottom)
+                required = max(required, top - need_top)
+
+        movable = not _is_preserved_entry(entry)
+        if required > 0.01 and movable:
+            allowed_by_floor = max(0.0, bottom - floor)
+            delta = min(required, allowed_by_floor, _REFLOW_MAX_SHIFT)
+            if delta > 0.01:
+                out[i] = _shift_entry_down(out[i], delta)
+                shifted += 1
+                top -= delta
+                bottom -= delta
+            if delta + 1e-6 < required:
+                clamped += 1
+                unresolved += 1
+        elif required > 0.01:
+            # immovable preserved/overlay barrier: never move it; surface the
+            # residual collision instead of silently pushing unrelated blocks.
+            unresolved += 1
+
+        placed.append({"x0": x0, "x1": x1, "top": top, "bottom": bottom})
 
     if shifted:
         stats["reflow_shifted_blocks"] = stats.get("reflow_shifted_blocks", 0) + shifted
         stats["reflow_pages"] = stats.get("reflow_pages", 0) + 1
-        if clamped:
-            # 撞上限的块仍会压上去 —— 必须显式计数，否则就是"看不见的失败"
-            stats["reflow_shift_clamped"] = (
-                stats.get("reflow_shift_clamped", 0) + clamped
-            )
-            logger.warning(
-                "[magicpdf] page reflow: %d block(s) hit the %.0fpt shift cap and "
-                "still collide",
-                clamped,
-                _REFLOW_MAX_SHIFT,
-            )
         logger.info(
             "[magicpdf] page reflow: shifted %d block(s) down to clear collisions",
             shifted,
         )
+    if clamped:
+        stats["reflow_shift_clamped"] = stats.get("reflow_shift_clamped", 0) + clamped
+        logger.warning(
+            "[magicpdf] page reflow: %d block(s) could not fully clear collision "
+            "(%.0fpt cap or page-bottom margin); residual overlap remains",
+            clamped,
+            _REFLOW_MAX_SHIFT,
+        )
+    if unresolved:
+        stats["reflow_unresolved_blocks"] = (
+            stats.get("reflow_unresolved_blocks", 0) + unresolved
+        )
+        if not clamped:
+            logger.warning(
+                "[magicpdf] page reflow: %d block(s) left overlapping an immovable "
+                "preserved region",
+                unresolved,
+            )
     return out
 
 
@@ -1149,6 +1336,26 @@ def _shift_entry_down(entry: Dict[str, Any], delta: float) -> Dict[str, Any]:
             cmds.append(cmd)
         new_payload["commands"] = cmds
         out["render_payload"] = new_payload
+    # Keep legacy compat command copies in lockstep too; copy them so the
+    # caller's original plan is never mutated.
+    for key in ("list_items", "toc_commands"):
+        obj = out.get(key)
+        if not isinstance(obj, dict):
+            continue
+        cmds = obj.get("commands")
+        if not isinstance(cmds, list) or not cmds:
+            continue
+        new_obj = dict(obj)
+        new_cmds = []
+        for cmd in cmds:
+            if isinstance(cmd, dict):
+                cmd = dict(cmd)
+                y = cmd.get("y")
+                if isinstance(y, (int, float)):
+                    cmd["y"] = float(y) - delta
+            new_cmds.append(cmd)
+        new_obj["commands"] = new_cmds
+        out[key] = new_obj
     out["reflow_shift_pt"] = round(float(out.get("reflow_shift_pt") or 0.0) + delta, 2)
     return out
 
@@ -1408,7 +1615,9 @@ def render_plan_to_pdf(
         # 页级纵向重排：在擦除之后、落笔之前，把撞上前一块的译文往下推。
         # 擦除用的是 src_box，不受下推影响；放这里是因为重排要读 payload 里已算好的
         # 每行 y —— 那正是布局阶段给出的真实占高。
-        page_entries = _reflow_page_entries(by_page[pno], h, stats)
+        page_entries = _reflow_page_entries(
+            by_page[pno], h, stats, fontname=fontname, has_source=src_doc is not None
+        )
         for entry in page_entries:
             text = _entry_text(entry)
             if not text:
@@ -1613,7 +1822,13 @@ def render_plan_to_pdf(
                 block_font,
                 stats,
                 avoid=_occupied_translation_boxes(
-                    by_page[pno], h, entry.get("block_id")
+                    page_entries,
+                    h,
+                    entry.get("block_id"),
+                    use_extent=True,
+                    fontname=block_font,
+                    exclude_entry=entry,
+                    has_source=src_doc is not None,
                 ),
             )
             _emit_render_trace(

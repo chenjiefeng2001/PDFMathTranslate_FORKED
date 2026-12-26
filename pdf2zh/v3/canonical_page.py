@@ -370,6 +370,14 @@ def annotate_toc(page: PageModel, toc_entries: Sequence[dict]) -> int:
             block.metadata["toc_page"] = str(entry.get("page", ""))
             block.metadata["toc_confidence"] = entry.get("confidence", 0.0)
             block.metadata["toc_line"] = entry.get("line")
+            try:
+                from pdf2zh.v3.toc_sidechannel import ensure_legacy_toc_entry
+
+                ensure_legacy_toc_entry(
+                    block, float(getattr(page, "width", 0.0) or 0.0)
+                )
+            except Exception:  # noqa: BLE001 -- enrichment is best-effort
+                pass
             hits += 1
             break
     return hits
@@ -391,14 +399,67 @@ def annotate_toc_scan(page: PageModel, lang_out: str = "zh-CN") -> int:
     返回新标记的块数（已带 toc_number 的块跳过，role 预标不阻塞补号）。
     """
     hits = 0
+    page_width = float(getattr(page, "width", 0.0) or 0.0)
+    try:
+        from pdf2zh.v3.toc_sidechannel import ensure_legacy_toc_entry
+    except Exception:  # noqa: BLE001
+        ensure_legacy_toc_entry = None  # type: ignore[assignment]
+
+    def _enrich(block) -> None:
+        if ensure_legacy_toc_entry is not None:
+            try:
+                ensure_legacy_toc_entry(block, page_width)
+            except Exception:  # noqa: BLE001 -- best-effort side-channel
+                pass
+
     for block in page.blocks:
-        if block.metadata.get("toc_number"):
+        if block.metadata.get("toc_number") or (
+            block.kind == "toc" and block.metadata.get("toc_title")
+        ):
+            _enrich(block)
             continue
         text = (block.text or "").strip()
         if "\n" in text:
             continue  # 多行块不判定（仍是疑似合并，交行级诊断）
         m = _RE_TOC_LINE.match(text)
         if not m:
+            # Fallback for single-line TOC blocks that carry a right-column
+            # page-number span but do not have 3+ dot leaders (spaced columns,
+            # glued page digits, unnumbered Preface/Appendix rows).  Requiring
+            # the geometric page column keeps ordinary body lines safe.
+            try:
+                from pdf2zh.v3.toc_analyzer import _span_geometric, parse_entry_text
+
+                line = block.lines[0] if block.lines else None
+                geo_page = (
+                    _span_geometric(line, page_width)
+                    if (line is not None and page_width > 0.0)
+                    else ""
+                )
+                if not geo_page:
+                    continue
+                ent = parse_entry_text(text)
+                if ent is not None:
+                    num = (ent.number or "").strip()
+                    title = (ent.title or "").strip()
+                    page_digits = (ent.page or geo_page).strip()
+                elif str(block.kind or "") in ("toc", "references"):
+                    num, title, page_digits = "", text, geo_page
+                else:
+                    continue
+                if not (num or title):
+                    continue
+                block.kind = "toc"
+                block.metadata["kind"] = "toc"
+                block.metadata["toc_number"] = num
+                block.metadata["toc_title"] = title
+                block.metadata["toc_page"] = page_digits
+                block.metadata["toc_confidence"] = 0.55
+                block.metadata["toc_scan"] = True
+                _enrich(block)
+                hits += 1
+            except Exception:  # noqa: BLE001 -- fallback is best-effort
+                pass
             continue
         num = (m.group("num") or "").strip()
         title = (m.group("title") or "").strip()
@@ -412,6 +473,7 @@ def annotate_toc_scan(page: PageModel, lang_out: str = "zh-CN") -> int:
         block.metadata["toc_page"] = page_digits
         block.metadata["toc_confidence"] = 0.55
         block.metadata["toc_scan"] = True
+        _enrich(block)
         hits += 1
     return hits
 

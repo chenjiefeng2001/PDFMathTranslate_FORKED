@@ -28,6 +28,8 @@ from pdf2zh.v3.toc_semantics import parse_toc_entry
 
 __all__ = [
     "entry_to_dict",
+    "entry_from_legacy_block",
+    "ensure_legacy_toc_entry",
     "translate_toc_entries",
     "resolve_toc_headings",
     "attach_toc_entries",
@@ -56,6 +58,169 @@ def entry_to_dict(e) -> dict:
         "heading_ref": None,
         "translated_title": "",
     }
+
+
+_LEADER_CHARS = ".·…‥"
+
+
+def _num_or(v, default=0.0) -> float:
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return float(default)
+
+
+def _clean_legacy_title(title: str, number: str = "", page: str = "") -> str:
+    """Normalize a legacy ``toc_title`` captured without span separation.
+
+    Some extractors glue the page number to the title (``protocol8`` /
+    ``The moral .9``).  The page column is PRESERVE-only, so the title fed to
+    the translator must not contain the printed page label or leader dots.
+    """
+    t = (title or "").strip()
+    if not t:
+        return ""
+    if page and t.endswith(page):
+        t = t[: -len(page)].rstrip()
+    t = re.sub(r"[\s.·…‥]+$", "", t).strip()
+    if number and t.startswith(number):
+        rest = t[len(number) :]
+        if not rest or rest[0] in " \t.:：-–—" or not rest[:1].isalnum():
+            t = rest.strip(" \t.:：-–—")
+    return re.sub(r"^[\s.·…‥]+|[\s.·…‥]+$", "", t).strip()
+
+
+def entry_from_legacy_block(block, page_width: float = 0.0) -> dict | None:
+    """Build a structured TOC entry from legacy block metadata/geometry.
+
+    Production magicpdf/MinerU models often carry only the legacy fields
+    ``toc_number`` / ``toc_title`` / ``toc_page`` (set by
+    ``split_toc_blocks`` / ``annotate_toc_scan``) and no ``toc_entries``.
+    Without this bridge the renderer's TOC branch receives an empty command
+    list and silently draws nothing (translated TOC visibly missing / original
+    left untouched).  Geometry is copied from the block's line/spans; no
+    re-inference from level/index.
+    """
+    md = getattr(block, "metadata", None) or {}
+    number = str(md.get("toc_number") or "").strip()
+    page = str(md.get("toc_page") or "").strip()
+    title = str(md.get("toc_title") or "").strip()
+    if not (title or number or page):
+        return None
+
+    lines = list(getattr(block, "lines", None) or [])
+    line = lines[0] if lines else None
+    bx0 = _num_or(getattr(block, "x0", 0.0), 0.0)
+    by0 = _num_or(getattr(block, "y0", 0.0), 0.0)
+    bx1 = _num_or(getattr(block, "x1", 0.0), 0.0)
+    by1 = _num_or(getattr(block, "y1", 0.0), 0.0)
+    if line is not None and (bx1 <= bx0 or by1 <= by0):
+        bx0 = _num_or(getattr(line, "x0", bx0), bx0)
+        by0 = _num_or(getattr(line, "y0", by0), by0)
+        bx1 = _num_or(getattr(line, "x1", bx1), bx1)
+        by1 = _num_or(getattr(line, "y1", by1), by1)
+    title_x = _num_or(getattr(line, "x0", bx0) if line is not None else bx0, bx0)
+    if title_x <= 0.0:
+        title_x = bx0
+
+    raw_line = (
+        (getattr(line, "text", "") if line is not None else "")
+        or getattr(block, "text", "")
+        or ""
+    ).strip()
+
+    # Page column: prefer the actual right-hand page span; otherwise estimate
+    # the start of the trailing page label from the line/bbox right edge.
+    page_x: float | None = None
+    font_size = _num_or(md.get("font_size") or getattr(block, "font_size", 0.0), 0.0)
+    if line is not None:
+        for sp in reversed(list(getattr(line, "spans", None) or [])):
+            txt = (getattr(sp, "text", "") or "").strip()
+            if not txt:
+                continue
+            sp_size = _num_or(getattr(sp, "size", 0.0), 0.0)
+            if sp_size > 0:
+                font_size = sp_size
+            if page and (txt == page or txt.endswith(page)):
+                sp_x0 = _num_or(getattr(sp, "x0", 0.0), 0.0)
+                sp_x1 = _num_or(getattr(sp, "x1", 0.0), 0.0)
+                if txt == page:
+                    page_x = sp_x0
+                else:
+                    est = sp_x1 - len(page) * 0.5 * max(sp_size, 1.0)
+                    if page_width <= 0.0 or est >= 0.5 * page_width:
+                        page_x = est
+                if page_x is not None:
+                    break
+    if page_x is None and page:
+        size = font_size if font_size > 0.0 else 10.0
+        right = _num_or(getattr(line, "x1", bx1) if line is not None else bx1, bx1)
+        page_x = right - len(page) * 0.5 * size
+    if page_x is None:
+        page_x = max(title_x, bx1)
+    if page_width > 0.0 and page:
+        page_x = max(title_x, min(page_x, max(bx1, page_width)))
+    else:
+        page_x = max(title_x, page_x)
+
+    # Leader detection: only the trailing leader run immediately before page.
+    before = raw_line
+    if page and before.endswith(page):
+        before = before[: -len(page)].rstrip()
+    lm = re.search(r"([.·…‥]+)\s*$", before)
+    leader = lm.group(1) if lm else ""
+
+    if not title:
+        t = raw_line
+        if number and t.startswith(number):
+            t = t[len(number) :].lstrip(" .:：-–—")
+        if page and t.endswith(page):
+            t = t[: -len(page)]
+        title = t
+    title_only = _clean_legacy_title(title, number, page)
+    full_title = (
+        f"{number} {title_only}".strip()
+        if number and title_only
+        else (title_only or number)
+    )
+    if not full_title:
+        return None
+
+    level = max(0, number.count(".")) if number else 0
+    return {
+        "title": full_title,
+        "number": number,
+        "title_only": title_only,
+        "level": level,
+        "page_number": page,
+        "destination_page": None,
+        "indent": round(title_x, 1),
+        "title_x": round(title_x, 1),
+        "page_x": round(page_x, 1),
+        "dot_leader": leader,
+        "leader_present": bool(leader),
+        "continuation": [],
+        "bbox": [
+            round(bx0, 1),
+            round(by0, 1),
+            round(bx1, 1),
+            round(by1, 1),
+        ],
+        "heading_ref": None,
+        "translated_title": "",
+    }
+
+
+def ensure_legacy_toc_entry(block, page_width: float = 0.0) -> bool:
+    """Attach a single structured entry when legacy TOC metadata is present."""
+    md = getattr(block, "metadata", None)
+    if not isinstance(md, dict) or md.get("toc_entries"):
+        return False
+    entry = entry_from_legacy_block(block, page_width)
+    if entry is None:
+        return False
+    md["toc_entries"] = [entry]
+    return True
 
 
 #: 开头编号/结构词剥离正则（把 "2.1 Dataset" → "Dataset"）。

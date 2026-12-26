@@ -277,8 +277,11 @@ def layout_toc_entry(
         page_result = _lay(FixedColumn(text=page_text, column_x=page_x, y=y))
 
     # ── Continuation lines: FixedAnchor at continuation_x, stepping down ─
+    # Continuations start **below the wrapped title lines**, not at the first
+    # continuation slot (a multi-line title would otherwise overlap them).
     cont_results: list[LayoutResult] = []
-    for k, cont in enumerate(continuations):
+    emitted = 0
+    for cont in continuations:
         if not (cont or "").strip():
             continue
         cont_results.append(
@@ -286,12 +289,13 @@ def layout_toc_entry(
                 FixedAnchor(
                     text=str(cont),
                     x=cont_x,
-                    y=y - (k + 1) * lh,
+                    y=y - (title_lines + emitted) * lh,
                     max_width=max(0.0, page_x - cont_x - gap),
                     role="title_x",
                 )
             )
         )
+        emitted += 1
 
     line_count = title_lines + len(cont_results)
     return TocEntryLayoutResult(
@@ -346,6 +350,9 @@ def toc_layout_commands(result: TocEntryLayoutResult) -> list[dict]:
                 "width": round(
                     float(res.line_widths[0] if res.line_widths else 0.0), 2
                 ),
+                "font_size": round(
+                    float(res.font_size if res.font_size else result.size), 2
+                ),
                 "level": result.level,
                 "bbox": list(result.bbox),
             }
@@ -358,6 +365,7 @@ def toc_layout_commands(result: TocEntryLayoutResult) -> list[dict]:
         x = float(res.bbox[0])
         y0 = float(res.bbox[1])
         lh = float(result.line_height or _DEFAULT_LINE_HEIGHT)
+        fs = round(float(res.font_size if res.font_size else result.size), 2)
         for i, (ln, w) in enumerate(zip(res.lines, res.line_widths)):
             cmds.append(
                 {
@@ -366,6 +374,7 @@ def toc_layout_commands(result: TocEntryLayoutResult) -> list[dict]:
                     "x": round(x, 2),
                     "y": round(y0 - i * lh, 2),
                     "width": round(float(w), 2),
+                    "font_size": fs,
                     "level": result.level,
                     "bbox": list(result.bbox),
                 }

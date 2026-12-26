@@ -116,17 +116,38 @@ def split_merged_block(block, page_width: float = 0.0) -> List[dict]:
 
     ``block`` 只需提供 ``text``（及可选的 ``lines``，``lines`` 带 ``spans``）。
     """
-    lines = [
-        (getattr(l, "text", "") or "") for l in (getattr(block, "lines", []) or [])
-    ]
+    line_objs = list(getattr(block, "lines", []) or [])
+    lines = [(getattr(l, "text", "") or "") for l in line_objs]
     if not lines:
         lines = [
             ln for ln in (getattr(block, "text", "") or "").split("\n") if ln.strip()
         ]
+        line_objs = []
     if not lines:
         return []
 
-    parsed = [parse_entry_text(ln) for ln in lines]
+    allow_unnumbered = str(getattr(block, "kind", "") or "") in ("toc", "references")
+    parsed: List[Optional[TOCEntry]] = []
+    geo_pages: List[str] = []
+    for i, ln in enumerate(lines):
+        l_obj = line_objs[i] if i < len(line_objs) else None
+        geo_page = (
+            _span_geometric(l_obj, page_width)
+            if (page_width > 0.0 and l_obj is not None)
+            else ""
+        )
+        geo_pages.append(geo_page or "")
+        entry = parse_entry_text(ln)
+        if entry is None and allow_unnumbered and geo_page:
+            title = (ln or "").strip()
+            if title.endswith(geo_page):
+                title = title[: -len(geo_page)]
+            title = re.sub(r"[\s.·…‥]+$", "", title).strip(" \t:.-–—")
+            title = re.sub(r"^[\s.·…‥]+|[\s.·…‥]+$", "", title).strip()
+            if title:
+                entry = TOCEntry(number="", title=title, page=geo_page, raw=ln)
+        parsed.append(entry)
+
     hit = sum(1 for e in parsed if e is not None)
     if len(lines) < 2 or hit < max(2, int(0.5 * len(lines))):
         return []
@@ -136,15 +157,23 @@ def split_merged_block(block, page_width: float = 0.0) -> List[dict]:
         if entry is None:
             continue
         page = entry.page
-        if not page and page_width > 0.0 and hasattr(block, "lines"):
-            for l_obj in block.lines:
-                if (getattr(l_obj, "text", "") or "") == ln:
-                    page = _span_geometric_check(l_obj, page_width)
-                    break
+        title = entry.title
+        geo_page = geo_pages[i] if i < len(geo_pages) else ""
+        if geo_page:
+            if not page:
+                page = geo_page
+            if title.endswith(page):
+                title = title[: -len(page)]
+            title = re.sub(r"[\s.·…‥]+$", "", title).strip(" \t:.-–—")
+            title = re.sub(r"^[\s.·…‥]+|[\s.·…‥]+$", "", title).strip()
+        elif not page and page_width > 0.0 and i < len(line_objs):
+            page = _span_geometric_check(line_objs[i], page_width)
+        if not title:
+            continue
         others.append(
             {
                 "number": entry.number,
-                "title": entry.title,
+                "title": title,
                 "page": page,
                 "raw": entry.raw,
                 "line": i,
@@ -176,7 +205,13 @@ def _span_geometric(line_obj, page_width: float) -> str:
     for span in getattr(line_obj, "spans", []) or []:
         txt = (getattr(span, "text", "") or "").strip()
         x0 = float(getattr(span, "x0", 0.0) or 0.0)
-        if x0 > 0.8 * page_width and txt.isdigit() and 1 <= len(txt) <= _PAGE_LEN_MAX:
+        is_page_label = bool(
+            txt
+            and (
+                txt.isdigit() or re.fullmatch(r"[ivxlcdmIVXLCDM]{1,5}", txt) is not None
+            )
+        )
+        if x0 > 0.8 * page_width and is_page_label and 1 <= len(txt) <= _PAGE_LEN_MAX:
             return txt
     return ""
 
@@ -281,6 +316,10 @@ def split_toc_blocks(page) -> int:
     from pdf2zh.v3.canonical_page import BlockModel, LineModel
 
     page_width = float(getattr(page, "width", 0.0) or 0.0)
+    try:
+        from pdf2zh.v3.toc_sidechannel import ensure_legacy_toc_entry
+    except Exception:  # noqa: BLE001 -- optional enrichment
+        ensure_legacy_toc_entry = None  # type: ignore[assignment]
     new_blocks = []
     splits = 0
     for block in page.blocks:
@@ -289,8 +328,9 @@ def split_toc_blocks(page) -> int:
             new_blocks.append(block)
             continue
         splits += 1
+        line_objs = list(getattr(block, "lines", []) or [])
         lines_by_text: dict = {}
-        for l_obj in getattr(block, "lines", []) or []:
+        for l_obj in line_objs:
             lines_by_text.setdefault(getattr(l_obj, "text", "") or "", l_obj)
         for ent in entries:
             nb = BlockModel()
@@ -303,12 +343,22 @@ def split_toc_blocks(page) -> int:
             nb.metadata["toc_scan"] = True
             raw = ent.get("raw", "")
             nb.text = raw
-            src = lines_by_text.get(raw)
+            idx = ent.get("line")
+            src = (
+                line_objs[idx]
+                if isinstance(idx, int) and 0 <= idx < len(line_objs)
+                else lines_by_text.get(raw)
+            )
             if src is not None:
                 nb.lines.append(src)
                 nb.x0, nb.y0, nb.x1, nb.y1 = src.x0, src.y0, src.x1, src.y1
             if not nb.lines and (block.x0 or block.x1):
                 nb.x0, nb.y0, nb.x1, nb.y1 = block.x0, block.y0, block.x1, block.y1
+            if ensure_legacy_toc_entry is not None:
+                try:
+                    ensure_legacy_toc_entry(nb, page_width)
+                except Exception:  # noqa: BLE001
+                    pass
             new_blocks.append(nb)
     page.blocks = new_blocks
     return splits

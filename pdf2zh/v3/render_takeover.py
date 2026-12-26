@@ -146,6 +146,55 @@ def apply_render_plan(
     return out
 
 
+def _estimate_translated_lines(
+    translated: str, font_size: float, box_w: float
+) -> float:
+    """Text-width line estimate (respecting hard paragraph newlines)."""
+    total = 0.0
+    paras = (translated or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    for para in paras:
+        est_width = sum(
+            font_size * (1.0 if unicodedata.east_asian_width(ch) in "WF" else 0.5)
+            for ch in para
+        )
+        total += max(1.0, math.ceil(est_width / box_w)) if para else 1.0
+    return max(1.0, total)
+
+
+def _wrapped_fits_after_shrink(
+    translated: str, font_size: float, box_w: float, box_h: float
+) -> bool:
+    """Would the legacy wrapped renderer fit this text inside its box (after
+    its shrink ladder)?  Used to suppress false ``shift_down`` decisions on
+    headings/TOC blocks (F-08): e.g. a CJK title estimated as 2 lines at the
+    nominal size is actually rendered as one shrunk line, so moving it down
+    corrupts reading order.
+
+    Best-effort: if the renderer helper cannot be imported, fall back to the
+    old conservative behaviour (``False``).
+    """
+    try:
+        from pdf2zh.v3.magicpdf_renderer import (
+            _plan_wrapped_layout,
+            _resolve_effect_font,
+        )
+
+        font = _resolve_effect_font(translated, "china-ss")
+        max_w = float(box_w) if float(box_w) > 0.0 else float("inf")
+        degenerate = float(box_h) <= 1.0
+        plan = _plan_wrapped_layout(
+            translated,
+            max_w,
+            float(box_h),
+            float(font_size),
+            font,
+            degenerate=degenerate,
+        )
+        return float(plan["stack_height"]) <= float(box_h) + 1e-6
+    except Exception:  # noqa: BLE001 -- prediction failure keeps old path
+        return False
+
+
 def fixup_render_plan(
     plan: Optional[Sequence[dict]],
     page_height: Optional[Dict[int, float]] = None,
@@ -213,12 +262,8 @@ def fixup_render_plan(
         box_h = max(0.1, float(dst[3] - dst[1]))
         line_h = max(2.0, font_size * 1.4)
         # 行数估算：全角（CJK/宽字符）按 1.0em、半角按 0.5em 计宽，
-        # 避免把大量全角文本低估成一行。
-        est_width = sum(
-            font_size * (1.0 if unicodedata.east_asian_width(ch) in "WF" else 0.5)
-            for ch in translated
-        )
-        est_lines = max(1.0, math.ceil(est_width / box_w))
+        # 避免把大量全角文本低估成一行；显式段落换行必须算作硬换行。
+        est_lines = _estimate_translated_lines(translated, font_size, box_w)
         # 7N-FIX-3（amount）：行高模型 —— 只有**换行行**才消耗完整 line_h，
         # 最后一行只需 1em（与 adaptive_layout 的高度判据一致）。旧模型
         # ``est_lines * line_h`` 会让 box_h < 1.4*fs 的 heading/单行盒
@@ -232,10 +277,14 @@ def fixup_render_plan(
         # large_shift）。因此 layout_ok=True 且无 overflow → keep；CLIP /
         # 布局失败 / 无 settled payload（heading 等）沿用文本估算。
         rp = item.get("render_payload")
-        if (
+        settled_commands = bool(
             isinstance(rp, dict)
-            and rp.get("layout_ok") is True
-            and not rp.get("overflow")
+            and rp.get("kind") in ("flow", "list", "toc")
+            and rp.get("commands")
+        )
+        if settled_commands and (
+            rp.get("kind") in ("list", "toc")
+            or (rp.get("layout_ok") is True and not rp.get("overflow"))
         ):
             # 7N-FIX-3（amount）：已定版 flow 布局（layout_ok=True 的
             # WRAP/SHRINK 结果）是权威 —— overflow 裁决已经过 adaptive_layout
@@ -245,11 +294,25 @@ def fixup_render_plan(
             # p263_1 产生 large_shift）。因此 layout_ok=True 且无 overflow →
             # keep；CLIP / 布局失败 / 无 settled payload（heading 等）继续
             # 走文本估算。
+            # list/toc 的命令由专用布局层（WRAP/SHRINK/PRESERVE）定版，
+            # 同样视为权威，避免 fixup 按整块 translated 文本长度误移。
             item["render_fixup"] = "keep"
             fixed.append(item)
             _emit_fixup_trace(trace, item, "keep")
             continue
         if est_height <= box_h * 1.25:
+            item["render_fixup"] = "keep"
+            fixed.append(item)
+            _emit_fixup_trace(trace, item, "keep")
+            continue
+        # F-08: non-command blocks (headings/TOC/...) may fit after the legacy
+        # renderer's own shrink ladder even though the nominal-size estimate
+        # says overflow.  Do not blindly shift them down (that used to invert
+        # title reading order and collide with the next block).
+        has_commands = isinstance(rp, dict) and bool(rp.get("commands"))
+        if not has_commands and _wrapped_fits_after_shrink(
+            translated, font_size, box_w, box_h
+        ):
             item["render_fixup"] = "keep"
             fixed.append(item)
             _emit_fixup_trace(trace, item, "keep")

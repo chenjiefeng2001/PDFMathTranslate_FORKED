@@ -84,10 +84,57 @@ def build_page_toc_payload(
         return {"tree": None, "entries": [], "commands": [], "translated_calls": []}
 
 
+def _default_toc_measure(text: str, size: float) -> float:
+    """Font-accurate width matching the renderer's effective font choice.
+
+    Host rendering draws pure-Latin runs with ``helv`` and CJK runs with
+    ``china-ss`` (see ``magicpdf_renderer._resolve_effect_font``).  Measuring
+    with the same font prevents layout underestimating Latin headers like
+    ``CHAPTER 1`` (nominal 0.5em estimate 45pt vs actual 56pt -> number/title
+    overlap in the rendered PDF).
+    """
+    from pdf2zh.semantic.layout.measure import measure_text
+
+    font = "helv" if all(ord(ch) < 0x2E80 for ch in (text or "")) else "china-ss"
+    return measure_text(text, font, size)
+
+
+def _block_toc_font_size(block) -> float:
+    md = getattr(block, "metadata", None) or {}
+    inferred = 0.0
+    for cand in (md.get("font_size"), md.get("font_size_max")):
+        try:
+            v = float(cand)
+        except (TypeError, ValueError):
+            v = 0.0
+        if v > 0.0:
+            inferred = v
+            break
+    if inferred <= 0.0:
+        try:
+            v = float(getattr(block, "font_size", 0.0) or 0.0)
+        except (TypeError, ValueError):
+            v = 0.0
+        inferred = v if v > 0.0 else 10.0
+    # TOC entries live on tight source line pitch; capping by the source line
+    # box height prevents a large span size from making adjacent entries'
+    # font-metric spans overlap vertically.
+    lines = list(getattr(block, "lines", None) or [])
+    if lines:
+        try:
+            line_h = abs(float(lines[0].y1) - float(lines[0].y0))
+        except (TypeError, ValueError, AttributeError):
+            line_h = 0.0
+        if line_h > 0.0:
+            inferred = min(inferred, line_h * 0.85)
+    return inferred if inferred > 0.0 else 10.0
+
+
 def build_block_toc_payload(
     block,
     translate: Callable[[str], str] | None = None,
-    size: float = 10.0,
+    size: float | None = None,
+    measure_width: Callable[[str, float], float] | None = None,
 ) -> dict:
     """一个 v3 ``BlockModel``（kind == \"toc\" 且带 toc_entries）→ 渲染载荷。
 
@@ -98,16 +145,18 @@ def build_block_toc_payload(
     entries = list((getattr(block, "metadata", {}) or {}).get("toc_entries") or [])
     if not entries:
         return {"commands": [], "translated_calls": []}
+    if size is None:
+        size = _block_toc_font_size(block)
     ys = _entry_baselines(entries, block)
     try:
-        renderer = TocRenderer()
+        renderer = TocRenderer(measure_width=measure_width or _default_toc_measure)
         calls: list[str] = []
 
         def _tr(s: str) -> str:
             calls.append(s)
             return (translate or (lambda t: t))(s)
 
-        cmds = renderer.render(entries, ys=ys, size=size, translate=_tr)
+        cmds = renderer.render(entries, ys=ys, size=float(size), translate=_tr)
         return {
             "commands": [c.to_dict() for c in cmds],
             "translated_calls": list(calls),
