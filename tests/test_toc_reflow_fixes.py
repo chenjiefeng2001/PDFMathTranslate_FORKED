@@ -418,6 +418,64 @@ def test_continuation_starts_after_wrapped_title_lines():
     assert len(set(ys)) == len(ys)
 
 
+def test_long_continuation_wraps_like_title_and_emits_all_lines():
+    cont_text = " ".join(["continuation-word"] * 14)
+    e = {
+        "title": "Short title",
+        "number": "1",
+        "title_only": "Short title",
+        "level": 1,
+        "page_number": "12",
+        "title_x": 72.0,
+        "page_x": 260.0,
+        "indent": 72.0,
+        "dot_leader": "...",
+        "leader_present": True,
+        "continuation": [cont_text],
+        "bbox": [72.0, 0.0, 260.0, 16.0],
+    }
+    r = layout_toc_entry(
+        e,
+        measure=_measure,
+        size=10.0,
+        y=700.0,
+        line_height=14.0,
+        translated_title="Short title",
+        translated_continuation=[cont_text],
+    )
+    assert len(r.continuation) == 1
+    c = r.continuation[0]
+    assert len(c.lines) >= 2
+    assert c.bbox[0] == 72.0 + 10.0  # continuation_x fallback preserved
+    assert r.line_count >= 1 + len(c.lines)
+    cont_cmds = [
+        cdict
+        for cdict in toc_layout_commands(r)
+        if cdict["kind"] == "title" and cdict["y"] <= r.y - r.line_height
+    ]
+    assert len(cont_cmds) == len(c.lines)
+    ys = [cdict["y"] for cdict in cont_cmds]
+    assert ys == sorted(ys, reverse=True)
+
+
+def test_entry_baselines_continue_below_last_block_line():
+    from pdf2zh.v3.toc_render_sidechannel import _entry_baselines
+
+    b = BlockModel(
+        text="1 A\n2 B",
+        kind="toc",
+        x0=72.0,
+        y0=700.0,
+        x1=300.0,
+        y1=712.0,
+        lines=[LineModel(text="1 A", x0=72.0, y0=700.0, x1=300.0, y1=712.0)],
+    )
+    ys = _entry_baselines([{}, {}], b)
+    assert ys[0] == 706.0
+    assert ys[1] == 692.0
+    assert ys[1] < ys[0]
+
+
 def test_empty_continuation_does_not_consume_a_line_slot():
     e = {
         "title": "A",

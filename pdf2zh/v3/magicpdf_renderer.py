@@ -1240,7 +1240,7 @@ def _reflow_page_entries(
     # v3 y-up: page bottom is floor; "down" = decreasing y.
     floor = _REFLOW_BOTTOM_MARGIN
     out = list(entries)
-    placed: List[Dict[str, float]] = []
+    placed: List[Dict[str, Any]] = []
     shifted = 0
     clamped = 0
     unresolved = 0
@@ -1252,16 +1252,39 @@ def _reflow_page_entries(
             x0, x1 = sorted((float(box[0]), float(box[2])))
         except (TypeError, ValueError, IndexError):
             x0 = x1 = 0.0
+        movable = not _is_preserved_entry(entry)
+        kind = str(entry.get("kind") or "")
+
+        def _inline_preserved_pair(p: Dict[str, Any]) -> bool:
+            """Narrow preserved formula/equation inside a wider block's x-band
+            (inline math) is not a stacked collision.  Display formulas that
+            span the same column are NOT skipped."""
+            curr_formula = (not movable) and kind in ("formula", "formula_inline")
+            prev_formula = p["preserved"] and p["kind"] in (
+                "formula",
+                "formula_inline",
+            )
+            if not (curr_formula or prev_formula):
+                return False
+            aw, bw = x1 - x0, p["x1"] - p["x0"]
+            if aw <= 0.0 or bw <= 0.0:
+                return False
+            if aw < bw * 0.75 and x0 >= p["x0"] - 0.5 and x1 <= p["x1"] + 0.5:
+                return True
+            if bw < aw * 0.75 and p["x0"] >= x0 - 0.5 and p["x1"] <= x1 + 0.5:
+                return True
+            return False
 
         required = 0.0
         for p in placed:
             if min(x1, p["x1"]) - max(x0, p["x0"]) <= _REFLOW_X_OVERLAP_PT:
                 continue  # different column / side-by-side: never a collision
+            if _inline_preserved_pair(p):
+                continue  # inline formula inside/around a prose block
             need_top = p["bottom"] - _REFLOW_MIN_GAP
             if top > need_top:
                 required = max(required, top - need_top)
 
-        movable = not _is_preserved_entry(entry)
         if required > 0.01 and movable:
             allowed_by_floor = max(0.0, bottom - floor)
             delta = min(required, allowed_by_floor, _REFLOW_MAX_SHIFT)
@@ -1273,12 +1296,22 @@ def _reflow_page_entries(
             if delta + 1e-6 < required:
                 clamped += 1
                 unresolved += 1
-        elif required > 0.01:
+        elif required > 1.0:
             # immovable preserved/overlay barrier: never move it; surface the
             # residual collision instead of silently pushing unrelated blocks.
+            # Sub-1pt touching box noise is not a meaningful unresolved overlap.
             unresolved += 1
 
-        placed.append({"x0": x0, "x1": x1, "top": top, "bottom": bottom})
+        placed.append(
+            {
+                "x0": x0,
+                "x1": x1,
+                "top": top,
+                "bottom": bottom,
+                "preserved": not movable,
+                "kind": kind,
+            }
+        )
 
     if shifted:
         stats["reflow_shifted_blocks"] = stats.get("reflow_shifted_blocks", 0) + shifted

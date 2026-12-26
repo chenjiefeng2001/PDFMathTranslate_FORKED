@@ -162,7 +162,59 @@ continuation 行号按实际发射序号递增，空字符串被跳过且不消�
 
 ---
 
-## 4. 结论
+## 4. 第二轮补充修复（持续审计）
+
+| ID | 严重度 | 问题 | 修复 |
+|---|---|---|---|
+| TOC-12 | **中** | continuation 使用 FixedAnchor（SHRINK）不换行；`toc_layout_commands` 又只发射 `lines[0]`，长 continuation 会压到 page 列或丢行 | continuation 改用 `adaptive_layout(target="title")` 走 WRAP→SHRINK→PRESERVE 阶梯；命令按 `_push_lines` 发射全部行；后续 continuation 按实际占用行数继续下移 |
+| TOC-13 | **中** | 宿主块条目数多于 `block.lines` 时，`_entry_baselines` 回退到绝对 `i * 14`（跳到页底附近） | 条目多于行时从末行中线继续向下步进；无行时从块顶向下估算 |
+| TOC-14 | **低** | preserve 的窄行内公式（x 宽度 < 同块 75% 且完全包含）被当作普通阻塞碰撞，产生 7 条误报 unresolved；<1pt 的盒贴边噪声也计 unresolved | 行内公式按 inline containment 跳过碰撞；preserved 残余碰撞仅 required > 1pt 时计入 |
+| TOC-15 | **低** | `build_page_toc_payload` 仍使用默认估算宽度，与块级生产路径不一致 | 默认注入 `_default_toc_measure` 实际字体度量 |
+
+- 50 页真实计划复算：`reflow_unresolved_blocks` 从 7 降到 **2**（1 条 clamp + 1 条同宽 display formula 真实残余），其余 5 条为行内公式误报消除。
+- 新增回归测试：`test_toc_reflow_fixes.py` 15 项 + `test_page_reflow_fixes.py` 15 项（共 30 项）。
+- 回归结果：核心 TOC/重排测试集合 **264 passed**；black 格式检查通过。
+
+---
+
+## 5. 桌面壳启动失败：根因与修复
+
+### 5.1 现象
+
+双击打包中间产物 `frontend/src-tauri/target/release/pdf2zh-desktop.exe`（或安装后从非仓库目录启动）时，主窗口不出现，只弹「PDFMathTranslate 启动失败」；而控制面板里的已安装版本 `C:\Users\<user>\AppData\Local\PDFMathTranslate` 一切正常。
+
+### 5.2 根因
+
+`spawn_api_server` 的 sidecar 解析顺序有两条分支：
+
+1. 可执行文件同级有 `pdf2zh-api-sidecar/pdf2zh-api-sidecar.exe`（安装形态，onedir 资源）→ 直接拉起；
+2. 否则退回开发态 `python -m pdf2zh.pdf2zh --api --port N`。
+
+`target/release/` 下**没有** `pdf2zh-api-sidecar/` 资源目录（那是 `bundle` 阶段才拷进去的），于是走第 2 条分支。而这条分支既没有固定工作目录也没有注入 `PYTHONPATH`，双击启动时 cwd 是 exe 所在目录（甚至用户目录），`python -m pdf2zh.pdf2zh` 因此解析到**全局 site-packages 里的旧版 pdf2zh**（`C:\Python313\Lib\site-packages\pdf2zh`）。该版本尚无 `--port` 参数，sidecar 以
+
+```
+error: unrecognized arguments: --port
+```
+
+立即退出。壳层只看到子进程秒退，弹出通用失败弹窗，且弹窗只给日志路径不给日志内容，真实错误（那一行 argparse 报错）藏在 `%TEMP%\pdf2zh-sidecar.log` 里，排障时完全丢失。
+
+### 5.3 修复（`frontend/src-tauri/src/main.rs`）
+
+| 变更 | 说明 |
+|---|---|
+| `find_repo_root(start)` | 从任意起点向上逐级查找同时含 `pdf2zh/pdf2zh.py` 与 `pyproject.toml` 的目录 |
+| 后备分支锚定源码树 | 命中仓库根后 `cmd.current_dir(&root)`，并把根目录前置进 `PYTHONPATH`（保留既有值，Windows 用 `;` 分隔） |
+| `log_tail(path, max_lines)` | 读取日志末尾 25 行（单条超长时截到末 1500 字符） |
+| 失败弹窗带日志尾巴 | 「启动失败」弹窗现在直接展示日志尾部；空日志显示 `<empty>` |
+| 模块文档 `PDF2ZH_API_URL` 列表缩进 | 修正 clippy `doc_overindented_list_items`（`-D warnings` 下为硬错误） |
+
+### 5.4 验证
+
+- `cargo build --release` 通过；`cargo fmt --check` 无差异；`cargo clippy --all-targets -- -D warnings` 通过；`cargo test` 通过。
+- 以 **cwd = exe 自身目录**（模拟双击）启动未安装的 release exe：进程存活，窗口标题 `PDFMathTranslate`，12 个 `msedgewebview2` 子进程；sidecar 命令行确认为 `"python" -m pdf2zh.pdf2zh --api --port 63440`，日志出现 `Uvicorn running on http://127.0.0.1:63440` 且前端健康检查持续返回 `GET /api/health 200 OK` —— 说明解析到的是仓库源码而非全局旧版。
+- 已安装形态（自带 `pdf2zh-api-sidecar/` 资源目录）不受影响，仍走第 1 条分支。
+
+## 6. 结论
 
 目录页重排链路现已补齐：
 

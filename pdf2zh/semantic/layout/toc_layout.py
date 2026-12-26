@@ -276,28 +276,39 @@ def layout_toc_entry(
     if page_text:
         page_result = _lay(FixedColumn(text=page_text, column_x=page_x, y=y))
 
-    # ── Continuation lines: FixedAnchor at continuation_x, stepping down ─
+    # ── Continuation lines: continuation_x, stepping down; WRAP like title ─
     # Continuations start **below the wrapped title lines**, not at the first
     # continuation slot (a multi-line title would otherwise overlap them).
+    # Each continuation runs through the same bounded title ladder so a long
+    # continuation wraps/shrinks instead of overflowing the page column.
     cont_results: list[LayoutResult] = []
-    emitted = 0
+    emitted_lines = title_lines
     for cont in continuations:
         if not (cont or "").strip():
             continue
-        cont_results.append(
-            _lay(
-                FixedAnchor(
-                    text=str(cont),
-                    x=cont_x,
-                    y=y - (title_lines + emitted) * lh,
-                    max_width=max(0.0, page_x - cont_x - gap),
-                    role="title_x",
-                )
-            )
+        c_avail = max(0.0, page_x - cont_x - gap)
+        c_anchor = FixedAnchor(
+            text=str(cont),
+            x=cont_x,
+            y=y - emitted_lines * lh,
+            max_width=c_avail,
+            role="title_x",
         )
-        emitted += 1
+        c_result = adaptive_layout(
+            c_anchor,
+            measure=measure,
+            avail_width=c_avail,
+            avail_height=0.0,
+            font_size=sz,
+            budget=b,
+            target="title",
+        )
+        cont_results.append(c_result)
+        emitted_lines += max(1, len(c_result.lines))
+        if c_result.overflow:
+            overflow = True
 
-    line_count = title_lines + len(cont_results)
+    line_count = emitted_lines
     return TocEntryLayoutResult(
         number=num_result,
         title=title_result,
@@ -385,5 +396,5 @@ def toc_layout_commands(result: TocEntryLayoutResult) -> list[dict]:
     _push("leader", result.leader)
     _push("page", result.page)
     for cont in result.continuation:
-        _push("title", cont)
+        _push_lines("title", cont)
     return cmds

@@ -31,8 +31,8 @@ __all__ = ["build_block_toc_payload", "build_page_toc_payload"]
 def _entry_baselines(entries: Sequence[Mapping], block) -> list[float]:
     """提取每个条目的垂直基线（v3 左下原点）。
 
-    优先用块内行 bbox 的中位 y（与阅读序一致），缺失时回退
-    ``index * line_step``。返回按条目序的 ``[y0, y1, ...]``。
+    优先用块内行 bbox 的中位 y（与阅读序一致）；条目多于行时沿用末行基线
+    继续向下步进，无行时从块顶向下估算。返回按条目序的 ``[y0, y1, ...]``。
     """
     ys: list[float] = []
     lines = list(getattr(block, "lines", None) or [])
@@ -47,8 +47,23 @@ def _entry_baselines(entries: Sequence[Mapping], block) -> list[float]:
             except (TypeError, ValueError):
                 base = 0.0
             ys.append(base)
+        elif lines:
+            ln = lines[-1]
+            try:
+                last = (
+                    float(getattr(ln, "y0", 0.0) or 0.0)
+                    + float(getattr(ln, "y1", 0.0) or 0.0)
+                ) / 2.0
+            except (TypeError, ValueError):
+                last = 0.0
+            ys.append(last - (i - len(lines) + 1) * 14.0)
         else:
-            ys.append(float(i * 14.0))
+            try:
+                y1 = float(getattr(block, "y1", 0.0) or 0.0)
+            except (TypeError, ValueError):
+                y1 = 0.0
+            base = (y1 - 10.0 - i * 14.0) if y1 > 0.0 else float(i * 14.0)
+            ys.append(base)
     return ys
 
 
@@ -78,6 +93,7 @@ def build_page_toc_payload(
             float(page_width),
             translate=translate,
             size=float(size),
+            measure_width=_default_toc_measure,
         )
     except Exception as exc:  # noqa: BLE001 -- TOC 侧信道失败不影响主链
         log.debug("toc_render_sidechannel: page payload failed: %s", exc)

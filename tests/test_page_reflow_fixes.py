@@ -181,6 +181,39 @@ def test_toc_without_commands_is_not_drawn_or_moved():
 # ---------------------------------------------------------------------------
 
 
+def _preserved_formula(box):
+    return {
+        "block_id": "formula",
+        "page": 0,
+        "kind": "formula",
+        "text": "",
+        "translated": "",
+        "render_path": "preserve_float",
+        "render_fixup": "preserve",
+        "src_box": list(box),
+        "dst_box": list(box),
+        "font_size": 12.0,
+        "render_payload": {"kind": "preserve", "commands": []},
+    }
+
+
+def test_inline_preserved_formula_does_not_count_as_unresolved_collision():
+    body = _flow("body", 50.0, 320.0, n=4)
+    inline_formula = _preserved_formula([70.0, 260.0, 120.0, 290.0])
+    stats = {}
+    _reflow_page_entries([body, inline_formula], 666.0, stats)
+    assert stats.get("reflow_unresolved_blocks") in (None, 0)
+    assert stats.get("reflow_shifted_blocks") in (None, 0)
+
+
+def test_width_matching_display_formula_remains_an_unresolved_barrier():
+    body = _flow("body", 50.0, 320.0, n=4)
+    display_formula = _preserved_formula([50.0, 260.0, 150.0, 290.0])
+    stats = {}
+    _reflow_page_entries([body, display_formula], 666.0, stats)
+    assert stats.get("reflow_unresolved_blocks") == 1
+
+
 def test_source_order_is_preserved_when_fixup_shifted_upper_block_down():
     upper = _flow("upper", 50.0, 540.0, n=1, src_top=600.0)
     lower = _flow("lower", 50.0, 560.0, n=1, src_top=560.0)
