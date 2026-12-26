@@ -12,7 +12,7 @@
 //! 环境变量：
 //! - PDF2ZH_API_PORT（默认 11009；仅在内置 sidecar 模式下生效）
 //! - PDF2ZH_API_URL  （设置后不再拉起 sidecar，直接连接该后端，如
-//!                    http://127.0.0.1:11009 或远程实例）
+//!   http://127.0.0.1:11009 或远程实例）
 //! - PDF2ZH_PYTHON   （默认 "python"；打包分发时应指向捆绑解释器/sidecar 可执行文件）
 
 use std::process::{Child, Command, Stdio};
@@ -181,6 +181,34 @@ fn sidecar_log_path() -> std::path::PathBuf {
     std::env::temp_dir().join("pdf2zh-sidecar.log")
 }
 
+/// 读取日志末尾若干行，供启动失败弹窗直接展示。
+///
+/// 打开失败的现场往往只有一行关键信息（`unrecognized arguments: --port`、
+/// `[Errno 10048]`、`No module named ...`），此前弹窗只给出日志路径，
+/// 用户还得自己去 %TEMP% 里翻；把尾巴带进弹窗即可一眼定位。
+fn log_tail(path: &std::path::Path, max_lines: usize) -> String {
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(_) => return String::new(),
+    };
+    let mut tail: String = text
+        .lines()
+        .rev()
+        .take(max_lines)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join("\n");
+    // 单行超长（进度条、traceback）时只留末端，避免弹窗撑爆
+    const MAX_CHARS: usize = 1500;
+    let len = tail.chars().count();
+    if len > MAX_CHARS {
+        tail = tail.chars().skip(len - MAX_CHARS).collect();
+    }
+    tail
+}
+
 fn sidecar_stdio(log_path: &std::path::Path) -> (Stdio, Stdio) {
     match std::fs::File::create(log_path) {
         Ok(file) => match file.try_clone() {
@@ -189,6 +217,23 @@ fn sidecar_stdio(log_path: &std::path::Path) -> (Stdio, Stdio) {
         },
         Err(_) => (Stdio::inherit(), Stdio::inherit()), // 退回旧行为
     }
+}
+
+/// 从 `start` 逐级向上寻找仓库根（同时含 `pdf2zh/pdf2zh.py` 与
+/// `pyproject.toml`）。
+///
+/// 存在的理由见 `spawn_api_server` 的后备分支：未安装的 `target/release`
+/// 可执行文件旁边没有捆绑 sidecar，只能退回 `python -m pdf2zh.pdf2zh`，
+/// 而那条路径必须锚定到源码树，否则会命中全局 site-packages 里的旧版本。
+fn find_repo_root(start: &std::path::Path) -> Option<std::path::PathBuf> {
+    let mut cursor = Some(start);
+    while let Some(dir) = cursor {
+        if dir.join("pdf2zh").join("pdf2zh.py").is_file() && dir.join("pyproject.toml").is_file() {
+            return Some(dir.to_path_buf());
+        }
+        cursor = dir.parent();
+    }
+    None
 }
 
 fn spawn_api_server(port: u16, log_path: &std::path::Path) -> Child {
@@ -236,6 +281,27 @@ fn spawn_api_server(port: u16, log_path: &std::path::Path) -> Child {
     cmd.args(["-m", "pdf2zh.pdf2zh", "--api", "--port", &port_arg])
         .stdout(out)
         .stderr(err);
+    // 把后备路径锚定到源码树。
+    //
+    // 直接跑打包中间产物 `target/release/pdf2zh-desktop.exe` 时（旁边没有
+    // `pdf2zh-api-sidecar/` 资源目录），就会走到这里；而双击运行时的工作
+    // 目录不是仓库根，`python -m pdf2zh.pdf2zh` 于是解析到**全局已安装的
+    // pdf2zh**。旧版本没有 `--port`，sidecar 以
+    // `error: unrecognized arguments: --port` 秒退，应用只留下一个
+    // 「启动失败」弹窗（打开失败的根因之一）。
+    // 固定 cwd + PYTHONPATH 到仓库根后，后备路径永远跑当前源码。
+    if let Ok(current_exe) = std::env::current_exe() {
+        if let Some(root) = current_exe.parent().and_then(find_repo_root) {
+            let mut search_path = root.clone().into_os_string();
+            if let Some(existing) = std::env::var_os("PYTHONPATH") {
+                if !existing.is_empty() {
+                    search_path.push(if cfg!(windows) { ";" } else { ":" });
+                    search_path.push(existing);
+                }
+            }
+            cmd.current_dir(&root).env("PYTHONPATH", search_path);
+        }
+    }
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.spawn()
@@ -399,11 +465,17 @@ fn main() {
                 if let Some(why) = outcome {
                     eprintln!("pdf2zh API server failed on 127.0.0.1:{port}: {why}");
                     use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+                    let tail = log_tail(&log_path, 25);
                     let _ = handle
                         .dialog()
                         .message(format!(
-                            "PDFMathTranslate 启动失败 / Failed to start\n\n{why}\n\n日志 / log:\n{}",
-                            log_path.display()
+                            "PDFMathTranslate 启动失败 / Failed to start\n\n{why}\n\n日志 / log:\n{}\n\n{}",
+                            log_path.display(),
+                            if tail.is_empty() {
+                                "<empty>".to_string()
+                            } else {
+                                tail
+                            }
                         ))
                         .kind(MessageDialogKind::Error)
                         .blocking_show();
