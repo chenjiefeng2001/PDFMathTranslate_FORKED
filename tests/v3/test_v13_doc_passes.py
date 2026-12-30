@@ -234,8 +234,12 @@ class TestTranslationPolicyPass(unittest.TestCase):
         formula = [b for b in p1.blocks if b.kind == "formula"][0]
         self.assertFalse(formula.metadata["translate"])
         toc = [b for b in p1.blocks if b.kind == "toc"][0]
-        # partial：只翻 source_text（标题），组合不含号段原文
-        self.assertTrue(toc.metadata["translated"].startswith("译_"))
+        # partial：只翻 source_text（标题）；号段原样保留在译名前面，
+        # 点线/页码不进 translator（``_compose`` 拼「号段 + 译文标题」）。
+        translated = toc.metadata["translated"]
+        self.assertIn("译_Parser", translated)
+        self.assertTrue(translated.startswith("5.2.1"))
+        self.assertNotIn("292", translated)
 
 
 class TestTypographyPass(unittest.TestCase):

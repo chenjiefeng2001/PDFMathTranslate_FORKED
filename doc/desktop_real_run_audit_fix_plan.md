@@ -1,0 +1,514 @@
+# 桌面端两次真实翻译：日志 + 产物审计与修复方案
+
+- 审计对象：`C:\Users\14977\AppData\Local\Temp\pdf2zh-sidecar.log`（176,334 字节，
+  2026-12-30 22:57 → 2026-12-31 03:0x），以及该日志对应的 4 份输出 PDF
+  （`C:\Users\14977\Downloads\Translate\`）。
+- 审计方法：日志原文 + `pymupdf` 产物几何/文本测量 + BabelDOC IL 复现探针（见
+  §2.3 探针清单）。所有结论都能由探针重跑复现，不依赖肉眼判断。
+- 本文件是**修复方案**（问题、证据、根因、落点、验证）。已落地的历史修复见
+  `doc/pdf_reflow_fix_plan.md`、`doc/toc_reflow_audit_fix_report.md`。
+
+---
+
+## 1. 结论摘要
+
+| 编号 | 问题 | 优先级 | 影响 | 用户可见后果 | 落点 |
+| --- | --- | --- | --- | --- | --- |
+| R-01 | Windows 跨进程状态文件竞态（`os.replace` WinError 5 / `msvcrt` Errno 13） | **P0** | 31 个失败段落中的 3 个 | 段落永久保持原文 | `pdf2zh/endpoint_health.py`、`pdf2zh/rate_limit.py` |
+| R-02 | sidecar 未打包 `pdf2zh_next` 内核 → 全部任务落回 legacy BabelDOC 管线 | **P0** | 4 份产物 | reflow/TOC/公式保护等 magicpdf 修复**全程未生效** | `deploy/pdf2zh-api-sidecar.spec` |
+| R-03 | Google 端点 CONNECT 阶段 5 s 太短（被误报成 `read timeout=5`） | **P0** | 23/31 失败段落 | 短标题/段落漏译，目录页/标题栏原样残留 | `pdf2zh/translator.py::HTTP_TIMEOUT` |
+| R-04 | 目录条目与作者行被 BabelDOC 合并成一条 `PdfLine` → 保护失效 | **P1** | 978 书目录页 | 点线丢失、页码粘连、条目顺序改变 | `pdf2zh/toc.py`、`pdf2zh/babeldoc_toc_protect.py` |
+| R-05 | ONNX 回退 CPU 时告警把「请求的 provider」当「生效的 provider」打印 | **P1** | 每次启动 | 排障被误导；打包版根本没有 CUDA provider DLL | `pdf2zh/doclayout.py`、spec |
+| R-06 | 日志编码错乱：全部中文按 cp936 落盘，ORT 原始 stderr 是 UTF-16LE 字节 | **P1** | 79 行 | 告警不可读，真实原因（缺 DLL）被截断 | `deploy/pdf2zh_sidecar.py`、`frontend/src-tauri/src/main.rs` |
+| R-07 | legacy 管线没有表格解析 → 多列表格被当正文合并翻译 | **P2** | `4e10d814` p204 | 表格内容变成乱码短句 | `pdf2zh/babeldoc_adapter.py`（R-02 落地后重评） |
+| R-08 | `...` 省略号被当普通文本翻译成 `。。。` | **P2** | 129 处/41 处 | 目录点线、引用省略号失真 | `_Pdf2zhBabeldocTranslator.translate` |
+| R-09 | 中英混排行（保留公式的斜体英文串 + 失败段落） | **P2** | 19/9/28 行 | 局部未译 | R-03/R-02 落地后复测 |
+| R-10 | `skipping TOC migration for "use_alternating_pages_dual"` | — | — | **已确认非缺陷**（本仓库自己的书签重建覆盖了它，dual 164 条与原书一致） | — |
+| R-11 | `MuPDF error: format error: Unsupported name table format` | — | — | **已确认非缺陷**（字形探针 0 个 U+FFFD） | — |
+| R-12 | `(Attempt 1/3)` × 50 与 65 条 WARNING | **P1** | 与 R-03 同源 | 重试风暴拖慢整批 | `translator.py` 重试/限流计数 |
+
+**一句话结论**：这两次真实翻译跑的**不是**我们修好的那条链路（R-02），同时又踩到
+两个与排版无关的 Windows 文件竞态/网络超时缺陷（R-01/R-03）。因此「产物目录页破损、
+个别段落原文残留」里，真正的排版缺陷只有 R-04 一条；其余是管线错配 + 环境缺陷。
+
+---
+
+## 2. 证据基础
+
+### 2.1 两次任务的真实上下文（日志原文）
+
+```
+2026-12-30 22:58:05,832 INFO pdf2zh.services.runtime_service: [task=task_0e3aaff6f417] batch concurrent execution: 12 file(s), K=2, pipeline=babeldoc
+2026-12-30 22:58:05,880 INFO pdf2zh.services.runtime_service: [task=task_0e3aaff6f417] pdf2zh_next kernel unavailable for engine 'google' (pdf2zh_next kernel not found: bundled kernel missing at 'C:\Users\14977\AppData\Local\PDFMathTranslate\pdf2zh-api-sidecar\_internal\pdf2zh\kernel\PDFMathTranslate-next.git' and no installed pdf2zh_next package.); falling back to the legacy BabelDOC pipeline
+2026-12-30 23:29:37,609 INFO pdf2zh.services.runtime_service: [task=task_4160fadf28b8] pdf2zh_next kernel unavailable for engine 'google' (...); falling back to the legacy BabelDOC pipeline
+```
+
+- `task_0e3aaff6f417`：12 文件批量，并发 K=2，22:58 开始（含 `4e10d814`、`7d4e8e88`）。
+- `task_4160fadf28b8`：单文件 `978-3-031-87715-5.pdf`，23:29 开始。
+- 引擎 `google`，`ONNX backend switch: auto -> cuda`，但实际会话是 CPU（R-05）。
+
+### 2.2 日志错误分布（31 条 `Error translating paragraph`）
+
+| 类型 | 数量 | 说明 |
+| --- | --- | --- |
+| `Read timed out. (read timeout=5)` | 23 | 见 R-03；失败项多为短标题（`Solid angle`、`Steradian`、`rad s`、`6.4 Validity andReliability in Experimentation`、`13.3 Territory and Evolutionary Theory`、`12.4 Biology of the Habitus`） |
+| `500 Server Error` | 4 | Google 端点/代理链路 |
+| `PermissionError`/`WinError 5` | 3 | 见 R-01（2 条 `rate_limit._lock` + 1 条 `endpoint_health.os.replace`） |
+| `ProxyError('Unable to connect to proxy', RemoteDisconnected(...))` | 1 | 代理断开 |
+
+另有 `(Attempt 1/3)` 50 条、`WARNING` 65 条（其中 79 行含非 ASCII 内容，全部是 cp936
+字节，见 R-06）。
+
+### 2.3 复现探针（全部可重跑）
+
+| 探针 | 路径 | 回答的问题 |
+| --- | --- | --- |
+| 目录 IL 复现 | `%TEMP%\opencode\pdfaudit\ildump.py` | BabelDOC 到底把一行拆成几个 `PdfLine`/`PdfFormula` |
+| 产物几何 | `...\pdfaudit\geom_audit.py`、`dump_blocks.py` | 输出页的文本块位置/字体/行序 |
+| 目录对照 | `...\pdfaudit\toc_compare.py` | 源页 vs 译文页逐行比对 |
+| 混排/省略号 | `...\pdfaudit\mixed_metrics.py` | 中英混排行、`。。。` 连串计数 |
+| 超时文案 | `...\pdfaudit\timeout_proxy.py` | 代理 CONNECT 卡住时 `requests` 的真实报错文案 |
+| 权限竞态 | 本文件 §4.1 | `os.replace`/`msvcrt` 在共享目录下的失败路径 |
+| 冻结代码指纹 | `%TEMP%\opencode\fpcheck\pyz_fingerprint.py` | 安装包内代码与本仓库是否一致 |
+
+### 2.4 产物基线（后续修复必须不低于此）
+
+| 文件 | 页 | 书签 | 中文字符占比 | 中英混排行 | `。。。` 连串 |
+| --- | --- | --- | --- | --- | --- |
+| `4e10d814.pdf`（mono） | 331 | 105 | 0.934 | 19（13 页） | 129 |
+| `7d4e8e88.pdf`（mono，数学重） | 337 | — | 0.567 | 9（7 页） | 0 |
+| `978-...-zh-CN.mono.pdf` | 296 | 164 | 0.863 | 28（23 页） | 41 |
+| `978-...-zh-CN.dual.pdf` | 592 | 164（=源书） | — | — | — |
+
+---
+
+## 3. P0 问题与修复
+
+### R-01 跨进程状态文件竞态：`permission denied` 直接把段落打死
+
+**证据（日志原文）**
+
+```
+2026-12-31 02:13:14,529 ERROR babeldoc...il_translator: Error translating paragraph. Paragraph: 3CXkb (in this setting.).
+Error: [WinError 5] Access is denied: 'C:\Users\14977\AppData\Local\Temp\pdf2zh_endpoint_health\.ep-ylglafom.tmp' -> 'C:\Users\14977\AppData\Local\Temp\pdf2zh_endpoint_health\ep-bc599e5a57aa1007711e952f.json'.
+```
+
+```
+2026-12-31 00:12:14,677 ERROR ... Paragraph: wgbRN (When ρ is regarded as a point of a manifold ...).
+Error: [Errno 13] Permission denied.
+  File "pdf2zh\translator.py", line 921, in _translate_and_store
+  File "pdf2zh\translator.py", line 718, in _throttle
+  File "pdf2zh\rate_limit.py", line 175, in reserve
+  File "pdf2zh\rate_limit.py", line 163, in _locked_state
+  File "pdf2zh\rate_limit.py", line 94, in _lock
+```
+
+**根因**
+
+1. `pdf2zh/endpoint_health.py::_write_state` 用 `tempfile.mkstemp` + `os.replace`
+   原子替换状态文件。Windows 上 `os.replace` 成功需要**目标文件**可被删除，而并发
+   进程/线程正用 `open(path)` 读同一个 `ep-*.json`（未带 `FILE_SHARE_DELETE`），
+   于是 `MoveFileEx` 返回 `WinError 5`。12 个文件 × K=2 并发把竞态窗口放大到必然触发。
+2. 该 `OSError` 没有任何兜底，一路冒泡到 `_Pdf2zhBabeldocTranslator.translate`
+   外层的 `except`，BabelDOC 就把整个段落记成失败并保留原文。
+3. `pdf2zh/rate_limit.py::_lock` 用 `msvcrt.locking(..., LK_NBLCK)` 抢锁，5 s 死线
+   到点直接 `raise`（`Errno 13`）。批量 12 文件并发时，锁持有者正在做
+   `makedirs`/`os.replace`/杀软扫描，5 s 并不够。
+
+**修复**
+
+- `endpoint_health._write_state`：`os.replace` 加重试（3~5 次，20→160 ms 抖动
+  退避），并把 `PermissionError`/`OSError` 彻底吞掉（记 `debug`）。丢一次冷却写入
+  只会让端点少冷却一轮，绝不能因此丢一个段落。
+- `endpoint_health._read_state` 已有容错，保持；`is_available` 的失败路径保持。
+- `rate_limit._lock`：抢锁超时改**降级为无锁**（`yield` 一个空上下文 + 一次性
+  `debug` 日志），而不是抛异常；死线从 5 s 提到 15 s。限流器失去一次精确预约的
+  代价，远小于丢掉一个段落。
+- 顺带把 `rate_limit._locked_state` 的 `PermissionError` 放在同一降级路径里。
+
+**验证**
+
+1. 新增回归测试：monkeypatch `os.replace` 前两次抛 `PermissionError`、第三次成功
+   → `record_failure()` 不抛，返回 `(failures, cooldown)`。
+2. monkeypatch `_lock` 抛 `PermissionError` → `reserve()` 正常返回。
+3. 用 `%TEMP%\opencode\pdfaudit` 下的并发脚本（8 线程 × 200 次
+   `record_failure`/`record_success`）跑 1 分钟，`WinError 5` 计数为 0。
+4. 真实重跑：日志中 `Error translating paragraph ... Permission` 计数 = 0。
+
+---
+
+### R-02 sidecar 没打包 `pdf2zh_next` 内核 → 所有修复都没跑
+
+**证据**
+
+- 日志两台任务都打印 `pdf2zh_next kernel unavailable ... falling back to the legacy
+  BabelDOC pipeline`。
+- 安装目录 `...\_internal\pdf2zh\kernel\` 下**只有** `jina_ocr_worker.py`、
+  `mineru_worker.py`、`marker_worker.py`、`v2_worker.py`；没有
+  `PDFMathTranslate-next.git`。
+- `deploy/pdf2zh-api-sidecar.spec` 的 `datas` 只收这四个 worker（第 86–90 行）。
+- 旧安装包（12/22 构建）冻结代码指纹缺 `_default_toc_measure`、
+  `_block_toc_font_size`、`_plan_wrapped_layout`、`_wrapped_fits_after_shrink`
+  ——即使内核在，magicpdf 的 TOC/reflow 也不会生效；新构建已含这四个符号
+  （`%TEMP%\opencode\fpcheck\pyz_fingerprint.py` 实测）。
+
+**根因**
+
+`pdf2zh/babeldoc_next_adapter.py::_ensure_next_kernel` 靠
+`sys.path.insert(0, pdf2zh/kernel/PDFMathTranslate-next.git)` 再 import
+`pdf2zh_next`。打包版里这个目录不存在 → 抛 `PDF2zhNextKernelMissing` →
+`runtime_service` 回落 legacy `babeldoc` 管线。**纯打包遗漏**，不是代码逻辑问题。
+
+**修复**
+
+1. `deploy/pdf2zh-api-sidecar.spec`：新增
+   ```
+   _NEXT_KERNEL_ROOT = _ROOT / "pdf2zh" / "kernel" / "PDFMathTranslate-next.git"
+   _NEXT_KERNEL_PKG  = _NEXT_KERNEL_ROOT / "pdf2zh_next"
+   ```
+   把 `_NEXT_KERNEL_PKG` 整棵子树（**38 个文件 / 0.49 MB**，含 `assets/`、
+   `config/`、`translator/`、`utils/`、`gui_translation.yaml`、`*.py`）以
+   `datas=[(src_file, 'pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next/<rel_dir>')]`
+   的形式收进包；排除 `__pycache__`、`*.pyc`（其中 `*.py` 35 个）。
+   **不要**整目录收：该目录 446 文件 / 17.41 MB，其中 240 个是 `.md`、还有
+   `docs/`、`test/`、`tests/`、`.github/`、`.ruff_cache/`、`.doctemp/`，全是构建噪声。
+2. 构建期硬断言：`_collect_next_kernel()` 里若 `_NEXT_KERNEL_PKG` 缺
+   `__init__.py` 或 `translator/` 就 `raise SystemExit`，让「漏打内核」再也不可能
+   静默产出安装包。
+3. `runtime_service` 回落消息加字段：`/api/health` 暴露 `next_kernel: bool`，
+   前端在「高级/诊断」里显示「当前为 legacy 管线（内核缺失）」；仅此一条不得阻塞翻译。
+4. 交付物：重建 sidecar → 重建 NSIS → 指纹断言 `pdf2zh_next` 55 个模块全在
+   `_internal/pdf2zh/kernel/PDFMathTranslate-next.git/`。
+
+**验证**
+
+1. `python -c "import pdf2zh.babeldoc_next_adapter as a; print(a.is_next_kernel_available())"`
+   → `True`（仓库内已应为 True，打包后必须也为 True）。
+2. 打包后新日志必须**不再**出现 `pdf2zh_next kernel unavailable`；出现
+   `pipeline=...` 选择为内核管线。
+3. 跑 3 页样本，断言输出 PDF 的 TOC 页点线/顺序与 §2.4 基线一致（R-04 修复后）。
+
+**风险**：默认管线从 legacy 切到内核管线是**行为级变更**，必须先在
+`978-3-031-87715-5.pdf` 第 6–8 页 + 一页正文上比对 mono/dual 产物再放行；保留
+`--parse-engine babeldoc`/legacy 手选回退。
+
+---
+
+### R-03 `read timeout=5`：其实是 CONNECT 阶段，不是读超时
+
+**证据**
+
+```
+2026-12-31 01:56:44,325 WARNING pdf2zh.translator: Google Translate 请求被限流/失败，重试中... (Attempt 1/3)
+(then) ... Error: HTTPSConnectionPool(host='translate.google.com', port=443): Read timed out. (read timeout=5)
+```
+
+`HTTP_TIMEOUT` 在仓库里是 `(5, 20)`（`pdf2zh/translator.py:279`），但报错写
+`read timeout=5`。本地复现（`...\pdfaudit\timeout_proxy.py`，用一个只 accept 不回包
+的本机代理）：
+
+```
+https://translate.google.com/translate_a/single -> ReadTimeout
+  | HTTPSConnectionPool(host='translate.google.com', port=443): Read timed out. (read timeout=5)
+http://translate.google.com/x               -> ReadTimeout
+  | HTTPConnectionPool(host='127.0.0.1', port=...): Read timed out. (read timeout=20)
+```
+
+结论：走 HTTPS 代理时 `requests`/urllib3 把 **connect timeout** 用作该 socket 的
+read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`。也就是说
+这些失败**不是"Google 回包慢"**，而是"代理 CONNECT/握手中途停下"，重试 3 次都在
+同一个 5 s 窗口里失败 → 段落落原文。
+
+**根因**
+
+- CONNECT/handshake 预算是 5 s，用户在 `translate.google.com` 走代理链路时不够。
+- 日志文案不区分阶段，误导排障（一眼看像 read timeout，于是去调 read timeout，
+  调了也没用）。
+
+**修复**
+
+- `pdf2zh/translator.py`：把常量改成可配置
+  `HTTP_TIMEOUT = (_env_float("PDF2ZH_HTTP_CONNECT_TIMEOUT", 10.0),
+                   _env_float("PDF2ZH_HTTP_READ_TIMEOUT", 30.0))`（沿用文件里已有的
+  `_env_float` 风格；默认 10/30 覆盖慢代理）。
+- 失败路径分类：`requests.Timeout` 里若 `exc.request` 无 `response` 且连接阶段
+  超时，日志写「connect/proxy handshake timeout」而不是 `Read timed out`；把
+  connect/read 两类分别计数进任务统计，方便用户看到「代理问题」而非「Google 慢」。
+- `_GOOGLE_RATE_LIMIT_FAIL_FAST`/重试计数里把 connect-timeout 归入可重试且
+  **不**触发 fail-fast（它不代表被限流），避免 `Attempt 1/3` 风暴把批次拖死（R-12）。
+- 启动预检（可选但高价值）：`bootstrap_network()` 之后探一次代理 CONNECT
+  （`https://translate.google.com/generate_204` HEAD，2 s），失败时只 WARNING，
+  带出口/代理地址，明确「代理不可用」这一唯一根因。
+
+**验证**
+
+1. 单测：本地 stall 服务 + `(5,20)`，断言新日志文案含 `connect`，且不含裸
+   `read timeout=`。
+2. 真实重跑（用户 `http://127.0.0.1:4599`）：`read timeout` 类段落失败 = 0。
+3. 若用户代理确实不可用，日志应只给 1 条「proxy CONNECT preflight failed」而不是
+   23 条段落错误。
+
+---
+
+## 4. P1 问题与修复
+
+### R-04 目录条目与作者行被合并成一条 `PdfLine`，保护规则全部失手
+
+**证据（源书 `978-3-031-87715-5.pdf` 第 6–8 页；`...\pdfaudit\ildump.py`
+`skip_translation=True`, `pages="6-8"` 输出）**
+
+单条点线行（**已保护**，输出正常）：第 12/14/15 条与 `Index`。
+
+被合并的行（**未保护**，输出破损）：
+
+```
+'10  Naturalism ... in Japan: Modernization of Nature as Normative Concept . .. . .. . . .. . .  195  Shinji Kajitani'
+'11  ...  209  Atsuko Fujino'
+'13  ...  237  Jun J. Nohara'
+'16  ...  285  Kimio Ito'
+'...  C1  Atsuko  Fujino'
+```
+
+探针输出 `track_chars=17/31/18/57/24`、`split_idx=None`：BabelDOC 把「点线+页码」和
+紧随其后的作者名拼成同一条 `PdfLine`，于是行尾不是页码 → `TOC_LEADER_RE`
+（`... (?P<page>{页码})\s*\)?$`，行尾锚定）永远不匹配；多条目拆分路径
+`_split_merged_toc_line` 又要求「≥2 个点线+页码匹配」，单条合并行只有 1 个匹配 →
+返回 `[]` → 原样交回给 BabelDOC 翻译。
+
+**产物后果（`978-...-zh-CN.mono.pdf` 第 7 页实测）**
+
+- 条目 10/11/13/16 点线被换成 `⋯⋯ 。⋯⋯`，页码与标题粘连（`历史观.209`、`第237章`），
+  作者名内联（`Shinji Kajitani` 直接跟在页码后）；
+- 条目顺序变成 `10,11,13,16,Correction,12,14,15,Index`（保护过的条目被拆成独立块后
+  被排版器重排）；未保护条目随正文翻译被整体挪位；
+- `Correction to:` 没有章节号 → `_MERGED_ENTRY_HEAD`（要求以数字开头）直接拒绝；
+- `C1`：`toc.py` 的 `_TOC_PAGE_TOK` 只认 `\d{1,4}`/范围/罗马数字，`[A-Za-z]\d{1,3}`
+  这类前页标记不支持。
+
+**根因**：保护规则的三个前提（行尾是页码、条目以编号开头、一行 ≥2 条）在真书
+目录里同时不成立。不是阈值问题，是**形态假设**问题。
+
+**修复（`pdf2zh/toc.py` + `pdf2zh/babeldoc_toc_protect.py`）**
+
+1. `_TOC_PAGE_TOK` 增加 `[A-Za-z]\d{1,3}`（覆盖 `C1`/`A1`/`B2`）；`_TOC_SPACE_PAGE_RE`
+   的 `page` 组同步扩展。`detect_toc_line`/`_score_toc` 页码宽度评分按新 token 的
+   末位数字右缘计算。
+2. `_split_merged_toc_line` 改成**单条也能拆**：
+   - 先找所有「点线+页码」匹配（非行尾锚定，允许页码后还有内容）；
+   - 若只有 1 个匹配且 `text[lead_end:]`（尾部）非空、不含点线字符、长度 ≥ 2 →
+     视为「条目 + 作者名」形态，产出 1 条 entry，并把尾部单独切出来；
+   - 若 ≥2 个匹配，维持现有逐条切分，**尾部同样单独切出**（现在是被吞掉的）。
+3. 切分产物从「title 行 + 点线页码公式」扩展为「title 行 + 点线页码公式 +
+   (可选)尾部行」三件套：尾部行**不**进假公式（作者名该翻译就翻译），但不能留在
+   title 行里被当标题翻译（那会把作者名拼进标题）。
+4. 条目头判定放宽：除 `_MERGED_ENTRY_HEAD`（编号开头）外，增加非编号白名单
+   `^(?:Correction to|Correction|Index|Appendix|Preface|Foreword|Contents|Bibliography|References|Part\b)`；
+   仅当该行同时有点线+页码匹配时才接受（避免把正文"Index"开头的句子当目录）。
+5. 保留 `TOC_PROTECT_THRESHOLD` 作为**逐条**阈值；不再要求「≥2 条才保护」——
+   单条合并行现在也走保护，因此 `_try_protect_merged_line` 的
+   `if len(entries) < 2: return None` 改为 `if not entries: return None`，
+   `_protect_toc_lines_in_page` 的调用顺序保持（先 merged、再单条）。
+6. 顺序问题：保护后的块按**原行 y 顺序**依次追加（现实现已按 entries 顺序），
+   关键是让 10/11/13/16 也进入这个序列，与其他条目同构 → 顺序自然恢复。
+
+**验证**
+
+1. `...\pdfaudit\ildump.py` 复跑 6–8 页，断言 9 条目录条目（10/11/12/13/14/15/16/
+   Correction/Index）全部命中保护，日志出现 9 条 `TOC protect ...`。
+2. 渲染 mono 第 7 页，与源页逐行比对：点线字符集一致、页码在右侧列、
+   `C1` 保留、条目顺序 = 源顺序。
+3. 回归测试（`tests/test_toc_reflow_fixes.py`）：用合成 `PdfCharacter` 几何构造
+   单条合并行（含作者尾部）、`C1` 页码、`Correction to:` 头，断言 3 种形态都被拆出。
+4. 全书 296 页跑一次，书签数仍为 164，且目录页无「页码粘连」。
+
+---
+
+### R-05 ONNX 回退时打印「requested == effective」
+
+**证据**
+
+```
+2026-12-30 22:57:31,679 INFO  pdf2zh.doclayout: ONNX session running on CPU (no GPU provider effective: ['CPUExecutionProvider'])
+2026-12-30 22:58:12,643 WARNING pdf2zh.doclayout: Backend 'cuda' was requested but the ONNX session fell back to CPU (requested ['CUDAExecutionProvider', 'CPUExecutionProvider']; effective ['CUDAExecutionProvider']): ...
+```
+
+后一条自相矛盾：说「fell back to CPU」，却把 `CUDAExecutionProvider` 标成
+`effective`。同一文件里 `warn_gpu_session_fallback` 的 docstring 明说
+`get_available_providers()` 是编译期注册表、`session.get_providers()` 在缺 DLL 时
+仍可能列出 CUDA —— 但调用点显然把 request 列表当 effective 传进去了。
+
+**根因**：调用点取的是「请求/注册」列表；真正的「生效」只能由
+`get_runtime_provider_status()['effective']`（真实创建一个最小会话再读）给出。
+打包侧 `deploy/pdf2zh-api-sidecar.spec` 又**故意**过滤掉
+`onnxruntime_providers_cuda.dll`/`tensorrt`，所以打包版里 CUDA 必然失败，但消息没
+告诉用户这一点。
+
+**修复**
+
+- `pdf2zh/doclayout.py`：`warn_gpu_session_fallback(backend, requested, effective)`
+  的调用点改用真实生效列表（缓存 `get_runtime_provider_status()`），并把措辞改成
+  「requested X; runtime effective Y」；CPU-only 时打一条
+  `GPU provider unavailable: CUDA/TensorRT DLLs not bundled (use Settings → GPU provider download)`。
+- 附带诊断：启动时检查 `onnxruntime/capi/onnxruntime_providers_cuda.dll` 是否存在，
+  缺了就 INFO 说明（不要 WARNING 刷屏），并确认 `/api/gpu/provider` 的下载落点就是
+  `_internal/onnxruntime/capi`。
+
+**验证**：打包版启动日志不再出现「effective ['CUDAExecutionProvider']」；GPU 机型上
+`/api/gpu/provider` 下载后重启会话能变成真实 `CUDAExecutionProvider`。
+
+---
+
+### R-06 日志编码：中文全按 cp936 写，ORT 原始行是 UTF-16LE
+
+**证据（字节级）**
+
+- 全日志 79 行含非 ASCII，**0 行**能按 UTF-8 解码，**79 行**能按 GBK 解码：
+  `b'\xc7\xeb\xc7\xf3\xb1\xbb\xcf\xde\xc1\xf7'` = GBK「请求被限流」。
+- ONNX Runtime 自己的 stderr 块是 UTF-16LE 字节混进 UTF-8 文件：
+  `b'\x1b\x00[\x001\x00;\x003\x001\x00m\x002\x000\x002\x006\x00-\x00'`
+  （= `ESC[1;31m` + `2026-` 的 UTF-16LE 形态），且被截断在
+  `provider_bridge_ort.cc:2395 onnxruntime::` 处，真正的失败原因（provider DLL 缺失）
+  压根没落进日志。
+
+**根因**
+
+- 冻结 sidecar 的 `sys.stderr` 是重定向文件，Python 按
+  `locale.getpreferredencoding()`（中文 Windows = cp936）编码 → 中文全成 GBK 字节。
+- `deploy/pdf2zh_sidecar.py` 没有 `PYTHONUTF8`/`PYTHONIOENCODING`，也没有
+  `sys.stderr.reconfigure`；Tauri 侧 `spawn_api_server` 也没给子进程设 UTF-8 环境。
+- ORT 的 C++ logger 直接写 stderr（宽字符/UTF-16LE），与 Python 的 cp936 字节流
+  混在同一个文件里。
+
+**修复**
+
+1. `deploy/pdf2zh_sidecar.py` 入口最前面（import 之前就设 env，import 之后
+   `sys.stdout.reconfigure(encoding="utf-8", errors="replace")` 同理 stderr）。
+2. `frontend/src-tauri/src/main.rs::spawn_api_server`：
+   `.env("PYTHONUTF8", "1").env("PYTHONIOENCODING", "utf-8")
+    .env("PYTHONLEGACYWINDOWSSTDIO", "0")`。
+3. 桌面壳读日志（`log_tail`）时按 UTF-8 解码失败就回退 UTF-16LE 抽样重解，并剥离
+   ANSI（`\x1b[...m`），保证失败对话框与「查看日志」里不再出现方块/问号。
+4. 顺手：`logging.Formatter` 用 `datefmt` 固定，避免和 ORT 行交错时切断消息。
+
+**验证**：新日志 0 行 GBK 可解码、0 个 `??????`；中文告警正常显示；ORT 的
+`provider_bridge_ort` 行完整可见（哪怕仍是英文）。
+
+---
+
+### R-12 `(Attempt 1/3)` 风暴与限流日志
+
+- 证据：`(Attempt 1/3)` 50 条、`WARNING` 65 条；`_GOOGLE_RATE_LIMIT_FAIL_FAST = 12`。
+- 根因：与 R-03 同源（connect 阶段超时被归入「限流/失败」并触发重试与冷却），
+  `429` 只出现 2 次，说明大部分重试并不是真的被限流。
+- 修复：R-03 的「connect-timeout 不算限流」落地后，重试分类与计数分离：
+  `rate_limit_failures` 只统计 429/CAPTCHA，传输超时单独计数；日志一条一因，
+  不重复打印同一段落的每次 attempt（改为 debug，最终失败才 WARNING）。
+
+---
+
+## 5. P2 问题（R-02 落地后再复评）
+
+### R-07 表格被当正文
+
+- 证据：`4e10d814.pdf` p204 出现 `过期。第1组`、`8 大型健康型1` 这类合并乱码。
+- 根因：legacy 路径 `YadtConfig` 未启用表格解析（`table_model` 未设置，
+  `TableParser` 阶段被移除），多列对齐文本被拼成一段再翻译。
+- 落点：`pdf2zh/babeldoc_adapter.py`（`YadtConfig` 构造处）。
+- 方案：当检测到可用表格模型 checkpoint 时设 `table_model`；否则**每条任务只告警
+  一次**「本任务未启用表格解析，表格可能被合并翻译」。R-02 落地后内核管线默认有
+  表格解析，先复评是否仍需改这里。
+
+### R-08 `...` → `。。。`
+
+- 证据：`4e10d814` 129 处、`978` mono 41 处。
+- 根因：省略号/点线是普通字符，送进 Google 后按中文标点习惯变成全角句号连串。
+- 落点：`pdf2zh/babeldoc_adapter.py::_Pdf2zhBabeldocTranslator.translate`。
+- 方案：把连续 ≥3 个 `.` 或 `…` 的 run 与前后的公式占位一起做占位符保护，翻译后
+  原样还原；只在 run 两侧无字母时生效，避免破坏 `...` 作为代码/公式的一部分。
+
+### R-09 中英混排行
+
+- 证据：19/9/28 行（13/7/23 页），典型 `对于每个 B →Mn。 Hence, a 2-positive unital mapping satisfies the ...`（保留公式的
+  `Noto Serif Italic` 斜体串未译）。
+- 根因：公式/斜体保留通道按「不是文本」保守保留整串；叠加 R-03 漏译段落。
+- 方案：先吃 R-03/R-02 收益，再复测；仅当混排行仍 >5 时才在
+  `babeldoc_formula_protect.py` 加「块内 ≥2 个拉丁单词 + 无数学运算符 → 放开翻译」。
+
+---
+
+## 6. 已确认非缺陷（不要"修"）
+
+| 现象 | 结论 |
+| --- | --- |
+| `skipping TOC migration for "use_alternating_pages_dual" mode` | 本仓库 `high_level._apply_bookmarks` 已重建书签；dual 164 条 = 源书 164 条，页码 2 倍缩放正确。只是 BabelDOC 内部提示，可降级为 debug。 |
+| `MuPDF error: format error: Unsupported name table format` | 字体子集化警告；三份产物全页字形探针 U+FFFD = 0。 |
+| `Found title paragraph: Stochastic Par tial ...` | BabelDOC 字符拼接在 kerning 间隙插空格（`Par tial`/`Introduc tion`）。属上游文本重建，标题识别本身正确；不属排版缺陷。 |
+| 几何重叠 | `geom_audit` 的重叠多数是空块，真实重叠只剩目录页与公式文本（R-04 覆盖）。 |
+
+---
+
+## 7. 落地顺序与验收
+
+| 步骤 | 内容 | 门槛 |
+| --- | --- | --- |
+| 1 | R-01 竞态修复 + 单测 | 并发压测 0 次 `WinError 5`；全量 pytest 绿；`black --check` 干净 |
+| 2 | R-03 超时/分类 + 单测 | 本地 stall 探针文案正确；不改变正常路径耗时 |
+| 3 | R-04 目录保护 + 单测 | 978 目录页 9/9 保护、顺序正确、`C1` 保留 |
+| 4 | R-05/R-06 可观测性 | 打包日志中文可读、ONNX 消息自洽 |
+| 5 | R-02 内核打包 + 重建 sidecar/NSIS | 指纹含 `pdf2zh_next` 55 模块；日志无 `kernel unavailable` |
+| 6 | 真实重跑两次任务的产品级留档 | 段落失败仅剩 Google 5xx/代理不可用；目录页无破损；书签数不降 |
+| 7 | R-07/R-08/R-09 复评 | 指标不劣于 §2.4，再决定是否动刀 |
+
+**回退**：R-02 若在内核管线引入回归，用 `--parse-engine babeldoc`（或前端「解析引擎」
+切 legacy）即可回到本次两次真实翻译的路径；R-04 保留
+`PDF2ZH_BABELDOC_TOC_PROTECT=0` 开关。
+
+**不推送 upstream**：全部提交只进 `origin`（`chenjiefeng2001/PDFMathTranslate_FORKED`）。
+
+---
+
+## 8. 实施记录（本次提交）
+
+| 编号 | 状态 | 落点 | 回归测试 |
+| --- | --- | --- | --- |
+| R-01 | 已落地 | `pdf2zh/atomic_state.py`（新）：`replace_with_retry` / `write_text_atomic`；`endpoint_health._write_state`、`rate_limit._write_state` 改用；`rate_limit._lock` 抢锁失败降级为无锁（`_LOCK_DEADLINE=15s`），不再抛 `Errno 13` | `tests/test_state_file_race.py`（5 条：重试成功、永久失败不抛、状态原子写、锁失败降级） |
+| R-02 | 已落地（打包 + 可观测性） | `deploy/pdf2zh-api-sidecar.spec`：`_collect_next_kernel_datas()` 把 `pdf2zh_next/` 运行期子树（38 文件）作为 `datas` 打进 `pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next`，构建期硬断言；`/api/health` 返回 `next_kernel`（仅文件系统/包探测，不 import 内核），首次健康检查打一条 WARNING + 前端常驻横幅 | `tests/test_sidecar_bundle_completeness.py::TestNextKernelIsBundled`（4 条）；`tests/test_services_api.py::test_health_reports_next_kernel` |
+| R-03 | 已落地 | `translator.py`：`_env_seconds`、`HTTP_TIMEOUT=(connect 10s, read 30s)`（`PDF2ZH_HTTP_CONNECT_TIMEOUT` / `PDF2ZH_HTTP_READ_TIMEOUT` 可覆盖）、`_classify_request_error`；Google `do_translate` 重试扩展到 `Timeout`/`ConnectionError`（`ProxyError` 是其子类），`(Attempt x/3)` 逐次尝试改 DEBUG | `tests/test_translator.py`：`test_google_read_timeout_is_retried_then_succeeds`、`test_google_connect_timeout_logs_phase_hint`、`test_google_all_endpoints_unreachable_raises_transport_error`（重试次数断言） |
+| R-04 | 已落地 | `toc.py`：`_TOC_PAGE_TOK`/`_TOC_SPACE_PAGE_RE`/`_score_toc` 支持 `[A-Za-z]\d{1,3}`（`C1`/`A2`）；`babeldoc_toc_protect.py`：`_split_merged_toc_line` 支持单条目 + 作者尾、折行标题续行、白名单头（`Correction to:`/`Index`/…）、非锚定头定位；三件套输出（标题行/点线页码公式/作者尾行）；`_try_protect_merged_line` 单条目也走保护 | `tests/test_babeldoc_toc_protect.py`：23 条（含 `C1`、`Correction to:`、单条 + 作者尾、续行、作者尾后接 `Index`、一行两条不吞并） |
+| R-05 | 已落地 | `doclayout.py`：`_execution_effective_providers()` 只保留执行级可用 provider（`_exec_gpu_providers()` 求交），日志同时打印 `registered` 与 `execution-effective`；缺 `onnxruntime_providers_cuda.dll` 时在 CUDA 告警里追加一行明确提示 | `tests/test_doclayout.py::TestBackendResolution::test_execution_effective_providers_strips_registered_but_dead_gpu` |
+| R-06 | 已落地 | `deploy/pdf2zh_sidecar.py::configure_stdio_encoding()`（`reconfigure(encoding="utf-8")` + `PYTHONUTF8`/`PYTHONIOENCODING`）；`frontend/src-tauri/src/main.rs`：两条拉起路径都注入 UTF-8 env；`log_tail` 改按字节读 + lossy 解码 + 去 NUL/ANSI（`normalize_log_text`） | `tests/test_sidecar_bundle_completeness.py::TestSidecarStdioIsUtf8`（4 条）；Rust `cargo fmt --check` / `clippy -D warnings` / `cargo test` |
+| R-12 | 已落地 | `translator.py`：逐次重试 DEBUG、最终失败在 `_translate_and_store` 打一条带分类的 WARNING；限流 fail-fast 只统计真实 429/CAPTCHA（`_record_rate_limit`），传输超时不再进限流计数 | 同上（`test_google_connect_timeout_logs_phase_hint` 断言不再出现 `(Attempt` 且不出现「被限流」） |
+| R-07/R-08/R-09 | **待复评（未动刀）** | 三者都是 legacy 管线的产物级现象；R-02 落地后需在内核管线产物上复测再决定 | — |
+| R-10/R-11 | 非缺陷 | 不改 | — |
+
+### 8.1 R-04 真实数据复核
+
+- 源书第 6 页（Contents）实测几何：页宽 439.36pt，页码右列起点 `209` = x 370.6、
+  `C1` 的 `1` = x 380.5，均 ≥ `0.8 × 439.36 = 351.5` ⇒ 置信度评分中
+  `page_col = 1.0`（合成单测里用 1200pt 页宽得 0.3 的保守值也能过 0.30 阈值）。
+- IL 复现（`%TEMP%\opencode\pdfaudit\ildump.py`，`skip_translation=True`）确认
+  被合并的真实形态：`'11  Fathers… A Historical View on'` +
+  `'Nature and Nurture in Edo and Meiji Japan … 209  Atsuko Fujino'` 是**两条**
+  `PdfLine`，后者没有条目头 ⇒ 新增的「折行续行」判定正是覆盖它。
+- 单测用真实字符串 + 逐字符几何重建这四种形态（单条 + 作者尾、`C1`、`Correction to:`、
+  折行续行）并断言切出的 title/page/tail 区间；`_protect_toc_lines_in_page` 端到端
+  断言段落按原顺序拆成「标题 / 点线页码公式 / 作者尾」。
+
+### 8.2 仍需在打包产物上确认的两件事
+
+1. 重建 sidecar + NSIS 后：`_internal/pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next/`
+   必须存在（38 文件/35 `.py`），`/api/health` 的 `next_kernel` 必须为 `true`。
+2. 新日志必须为 UTF-8（0 行 GBK 可解码、无 `??????`），且不再出现
+   `pdf2zh_next kernel unavailable`。这两项都属「构建后验证」，本文件给出判据。
+
+### 8.3 复测中发现并修掉的既有红灯
+
+- `tests/v3/test_v13_doc_passes.py::TestTranslationPolicyPass::test_translate_document_honors_policy`
+  在 `03919599` 引入 `toc_sidechannel._compose`（号段原样保留 + 只翻标题）后就已失效
+  （断言仍是旧行为 `translated.startswith("译_")`），用 `git stash` 在干净 HEAD 上
+  复现 ⇒ **与本轮改动无关**。现改为断言「号段保留、标题已译、页码不进译文」。
+- 该红灯能长期存在而 fork 显示绿灯的原因：`.github/workflows/python-publish.yml` 的
+  `test` job 由「Check if running in main repository」门控，在 fork 上被 **skipped**；
+  push 到 fork `main` 实际只跑 `black.format.yml`。完整 pytest 必须手动
+  dispatch `fork-test`（需 `gh` 登录）。因此本轮以本地全量 `pytest tests` 为准。
+
