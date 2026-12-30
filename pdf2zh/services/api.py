@@ -557,14 +557,20 @@ def create_api_app(
     @app.get("/api/health")
     def health() -> Dict[str, Any]:
         nonlocal _health_first_call
-        # 内核可用性只做文件系统/包探测（不 import pdf2zh_next）：health 是桌面端
-        # 每 200ms 轮询的就绪探针，导入内核会把首屏拖慢数秒。
+        # 就绪探针每 200ms 轮询一次，所以这里只做**便宜**判断：目录/包在不在。
+        # 真正 import 内核（约 2.6s）放在后台线程里跑一次，结果由后续 health
+        # 返回 —— 只看目录会在打包版上说谎（缺 tomlkit 时目录齐全、任务照旧回落）。
         try:
-            from pdf2zh.babeldoc_next_adapter import is_next_kernel_available
+            from pdf2zh.babeldoc_next_adapter import (
+                next_kernel_probe_pending,
+                next_kernel_status,
+            )
 
-            next_kernel = bool(is_next_kernel_available())
-        except Exception:  # noqa: BLE001 -- 探测失败按不可用处理
-            next_kernel = False
+            next_kernel, next_kernel_reason = next_kernel_status()
+            next_kernel_probe = next_kernel and next_kernel_probe_pending()
+        except Exception as exc:  # noqa: BLE001 -- 探测失败按不可用处理
+            next_kernel, next_kernel_reason = False, f"{type(exc).__name__}: {exc}"
+            next_kernel_probe = False
         if _health_first_call:
             _health_first_call = False
             logger.info(
@@ -573,13 +579,17 @@ def create_api_app(
             )
             if not next_kernel:
                 logger.warning(
-                    "pdf2zh_next kernel missing: every task will fall back to the "
-                    "legacy BabelDOC pipeline (magicpdf reflow/TOC fixes inactive)"
+                    "pdf2zh_next kernel unavailable (%s): every task will fall back "
+                    "to the legacy BabelDOC pipeline (magicpdf reflow/TOC fixes "
+                    "inactive)",
+                    next_kernel_reason or "unknown reason",
                 )
         return {
             "status": "ok",
             "tasks": len(svc.list_task_ids()),
             "next_kernel": next_kernel,
+            "next_kernel_reason": next_kernel_reason,
+            "next_kernel_probe_pending": next_kernel_probe,
         }
 
     # ── engines ───────────────────────────────────────────────────────────

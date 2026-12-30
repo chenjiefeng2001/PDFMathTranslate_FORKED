@@ -122,26 +122,39 @@ export function AppShell({ children }: { children: ReactNode }) {
   // 按钮标签仍是旧语言、ConfigProvider 的 antd 内置文案也停在旧语言。
   const lang: Lang = (i18n.resolvedLanguage as Lang) || currentLang();
   const [settingsOpen, setSettingsOpen] = useState(false);
-  // `next_kernel=false` 表示 sidecar 回落到 legacy BabelDOC 管线（内置内核缺失）：
-  // 真实两次桌面翻译的根因。这里给一条常驻横幅——否则用户只会觉得「修复没生效」。
-  const [legacyPipeline, setLegacyPipeline] = useState(false);
+  // `next_kernel=false` 表示 sidecar 回落到 legacy BabelDOC 管线（内置内核缺失或
+  // 缺第三方依赖）：真实两次桌面翻译的根因。这里给一条常驻横幅——否则用户只会
+  // 觉得「修复没生效」。附带原因（如 `No module named 'tomlkit'`），因为「内核
+  // 目录齐全、health 报 true、任务却回落 legacy」这种事故只有原因能定位。
+  const [legacyPipeline, setLegacyPipeline] = useState<string | null>(null);
 
   useEffect(() => {
     let cancelled = false;
     let timer = 0;
     let attempts = 0;
+    const MAX_ATTEMPTS = 45;
     // sidecar 启动比首帧慢：单次探测在「服务还没起来」时只会静默失败，
-    // 横幅就永远不出现。按 ReadyGate 的节奏重试，拿到第一份 health 即止。
+    // 横幅就永远不出现。按 ReadyGate 的节奏重试；内核深度探测要真正 import
+    // 一次内核（约 2.6s），所以 pending 期间继续等，别把浅结论当定论。
     const poll = () => {
       if (cancelled) return;
       getHealth()
         .then((h) => {
           if (cancelled) return;
-          setLegacyPipeline(h?.next_kernel === false);
+          if (h?.next_kernel === false) {
+            setLegacyPipeline(h.next_kernel_reason || "");
+            return;
+          }
+          if (h?.next_kernel_probe_pending) {
+            attempts += 1;
+            if (attempts < MAX_ATTEMPTS) timer = window.setTimeout(poll, 1000);
+            return;
+          }
+          setLegacyPipeline(null);
         })
         .catch(() => {
           attempts += 1;
-          if (!cancelled && attempts < 30) {
+          if (!cancelled && attempts < MAX_ATTEMPTS) {
             timer = window.setTimeout(poll, attempts < 5 ? 300 : 1000);
           }
         });
@@ -224,12 +237,17 @@ export function AppShell({ children }: { children: ReactNode }) {
             </Button>
           </Space>
         </header>
-        {legacyPipeline && (
+        {legacyPipeline !== null && (
           <Alert
             banner
             type="warning"
             showIcon
             message={t("ui.legacy_pipeline")}
+            description={
+              legacyPipeline
+                ? t("ui.legacy_pipeline_reason", { reason: legacyPipeline })
+                : undefined
+            }
             style={{ borderRadius: 0 }}
           />
         )}

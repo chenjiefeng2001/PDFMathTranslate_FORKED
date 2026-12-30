@@ -32,6 +32,7 @@
 
 from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 
+import importlib.util
 import sysconfig
 from pathlib import Path
 
@@ -114,6 +115,21 @@ for _required_dir in (
     if not _required_dir.is_dir():
         raise SystemExit(f"pdf2zh_next kernel incomplete (missing {_required_dir})")
 
+# 内核的第三方依赖必须显式 hiddenimports。内核是**运行期按路径 import** 的，
+# PyInstaller 的静态 modulegraph 追踪不到这棵子树，于是出现「目录齐全、
+# /api/health 报 true、任务却照旧回落 legacy」的假绿。真实事故（安装版 sidecar）：
+#   pdf2zh_next kernel unavailable for engine 'google'
+#   (pdf2zh_next kernel / BabelDOC engine not available: No module named 'tomlkit')
+# ``tomlkit`` 是内核 config 的顶层依赖（pdf2zh_next.config.model）；另外三个是
+# translator_impl 里各引擎的依赖，同样只在运行期被 import。
+_NEXT_KERNEL_HIDDEN = ('tomlkit', 'deepl', 'tencentcloud', 'xinference_client')
+for _mod in _NEXT_KERNEL_HIDDEN:
+    if importlib.util.find_spec(_mod) is None:
+        raise SystemExit(
+            'pdf2zh_next kernel dependency missing from the build environment: '
+            f'{_mod} (install it before packaging)'
+        )
+
 
 def _collect_next_kernel_datas():
     """收集 ``pdf2zh_next`` 运行期子树（排除 docs/tests/缓存）。
@@ -189,6 +205,8 @@ a = Analysis(
         *collect_submodules('tiktoken_ext'),
         'tiktoken',
         'pyzstd',
+        # 内置 pdf2zh_next 内核的第三方依赖（运行期按路径 import，见文件头注释）
+        *_NEXT_KERNEL_HIDDEN,
     ],
     hookspath=[],
     runtime_hooks=[],

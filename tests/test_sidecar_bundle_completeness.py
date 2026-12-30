@@ -366,12 +366,37 @@ class TestNextKernelIsBundled(unittest.TestCase):
         import re
 
         pkg = REPO / "pdf2zh" / "kernel" / "PDFMathTranslate-next.git" / "pdf2zh_next"
+        if not pkg.is_dir():
+            # 内核是 submodule：普通 clone（CI 未 init submodule）里为空，
+            # 此时只能校验 spec 文本，磁盘断言要跳过而不是判红。
+            self.skipTest("bundled pdf2zh_next kernel submodule not checked out")
         text = SPEC.read_text(encoding="utf-8")
         parts = re.findall(r'_NEXT_KERNEL_PKG /\s*((?:"[^"]+"(?:\s*/\s*)?)+)', text)
         self.assertGreaterEqual(len(parts), 4)
         for raw in parts:
             rel = "/".join(re.findall(r'"([^"]+)"', raw))
             self.assertTrue((pkg / rel).exists(), f"spec 断言的内核文件不存在：{rel}")
+
+    def test_spec_declares_kernel_third_party_deps(self):
+        """内核是运行期按路径 import 的，第三方依赖必须显式 hiddenimports。
+
+        实测事故：``_internal`` 里 38 个内核文件全在、``/api/health`` 报
+        ``next_kernel=true``，任务却照旧回落 legacy，日志唯一线索是
+        ``No module named 'tomlkit'``（PyInstaller 的静态 modulegraph 看不到
+        这个子树）。
+        """
+        import importlib.util
+
+        text = SPEC.read_text(encoding="utf-8")
+        self.assertIn("_NEXT_KERNEL_HIDDEN", text)
+        self.assertIn("*_NEXT_KERNEL_HIDDEN,", text)
+        for name in ("tomlkit", "deepl", "tencentcloud", "xinference_client"):
+            self.assertIn(name, text, f"spec 未声明内核依赖 {name}")
+            try:
+                found = importlib.util.find_spec(name) is not None
+            except (ImportError, ValueError):
+                found = False
+            self.assertTrue(found, f"内核依赖 {name} 未安装，打包会漏收")
 
     def test_collector_excludes_docs_tests_and_caches(self):
         """整个目录 446 文件 / 17.4MB，运行期子树只有 38 文件 / 0.49MB。"""
@@ -394,6 +419,8 @@ class TestNextKernelIsBundled(unittest.TestCase):
 
     def test_kernel_package_exists_in_the_repo(self):
         pkg = REPO / "pdf2zh" / "kernel" / "PDFMathTranslate-next.git" / "pdf2zh_next"
+        if not pkg.is_dir():
+            self.skipTest("bundled pdf2zh_next kernel submodule not checked out")
         self.assertTrue((pkg / "__init__.py").is_file())
         self.assertTrue((pkg / "high_level.py").is_file())
         count = sum(1 for p in pkg.rglob("*.py") if "__pycache__" not in p.parts)

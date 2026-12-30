@@ -14,6 +14,10 @@ export function getHealth(): Promise<{
   status: string;
   tasks: number;
   next_kernel?: boolean;
+  /** 内核深度探测（真的 import 一次）的失败原因；null 表示可用/尚未出结论。 */
+  next_kernel_reason?: string | null;
+  /** 深度探测还在后台跑：此时 next_kernel=true 只是「目录在」的浅结论。 */
+  next_kernel_probe_pending?: boolean;
 }> {
   return api().get("/api/health");
 }

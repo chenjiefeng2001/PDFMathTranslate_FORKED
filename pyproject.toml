@@ -45,6 +45,11 @@ dependencies = [
     # `uv sync` 都没有 → 闸门静默降级成"只看结构"，修档路径整条失效。
     "pypdfium2",
     "rich",
+    # 内置 pdf2zh_next 内核的 config 顶层导入它（`pdf2zh_next.config.model`）。
+    # 打包 sidecar 时发现：_internal 下内核文件齐全、/api/health 报可用，但
+    # 任务仍回落 legacy —— 根因就是 PyInstaller 没收集这个「运行期按路径
+    # import」的依赖（静态 modulegraph 看不到内核）。
+    "tomlkit",
 ]
 
 [project.optional-dependencies]

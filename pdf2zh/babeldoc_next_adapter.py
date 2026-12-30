@@ -76,6 +76,84 @@ def is_next_kernel_available() -> bool:
         return False
 
 
+#: 深度探测（真的 import 内核）的结果缓存：``(ok, reason)``。
+_probe_result: Optional[tuple[bool, str]] = None
+_probe_lock = threading.Lock()
+_probe_start_lock = threading.Lock()
+_probe_thread: Optional[threading.Thread] = None
+
+
+def probe_next_kernel() -> tuple[bool, str]:
+    """真正 import 一次内核，返回 ``(可用, 失败原因)``；结果缓存，只跑一次。
+
+    只看目录是否存在的浅探测会在打包版上说谎：真实故障（安装版 sidecar）里
+    ``_internal`` 下 38 个内核文件都在、``/api/health`` 也报 ``next_kernel=true``，
+    但任务实际照旧回落 legacy —— 原因只是内核对第三方依赖（``tomlkit``）的
+    导入没被 PyInstaller 收集：
+
+        pdf2zh_next kernel unavailable for engine 'google'
+        (pdf2zh_next kernel / BabelDOC engine not available: No module named 'tomlkit')
+
+    一次 import 约 2.6s，所以只在后台线程里跑，结果给 ``/api/health`` 用。
+    """
+    global _probe_result
+    with _probe_lock:
+        if _probe_result is not None:
+            return _probe_result
+        try:
+            _ensure_next_kernel()
+            importlib.import_module("pdf2zh_next.high_level")
+        except Exception as exc:  # noqa: BLE001 -- 任何导入失败都要能报出来
+            _probe_result = (False, f"{type(exc).__name__}: {exc}")
+            logger.warning(
+                "pdf2zh_next kernel cannot be imported here (%s): every BabelDOC "
+                "task will fall back to the legacy pipeline",
+                _probe_result[1],
+            )
+        else:
+            _probe_result = (True, "")
+            logger.info("pdf2zh_next kernel import verified")
+        return _probe_result
+
+
+def _start_probe_thread() -> None:
+    global _probe_thread
+    with _probe_start_lock:
+        if _probe_thread is not None or _probe_result is not None:
+            return
+        thread = threading.Thread(
+            target=probe_next_kernel, name="pdf2zh-next-probe", daemon=True
+        )
+        _probe_thread = thread
+    thread.start()
+
+
+def next_kernel_status() -> tuple[bool, Optional[str]]:
+    """便宜的就绪判断 + 后台深度探测：``(是否可用, 不可用原因)``。
+
+    首次调用立刻返回浅探测结果并起一个后台线程 import 内核；之后的调用返回
+    真实结论。这样 health 不会被 2.6s 的 import 拖住，而「内核缺依赖」这件事
+    会在一两秒后变成 ``next_kernel=false`` + 具体原因，而不是永远说谎。
+    """
+    if not is_next_kernel_available():
+        return False, "bundled pdf2zh_next kernel not found"
+    if _probe_result is not None:
+        ok, reason = _probe_result
+        return ok, (reason or None)
+    _start_probe_thread()
+    return True, None
+
+
+def next_kernel_probe_pending() -> bool:
+    """深度探测是否还在后台跑（前端据此多等一两秒再判「内核是否可用」）。
+
+    只看浅探测会误报：打包版目录齐全但缺依赖，health 首帧给 ``true``、任务却
+    回落 legacy。前端拿到 ``pending=True`` 就继续轮询，不会在探测完成前把
+    ``next_kernel=true`` 当成定论。
+    """
+    return _probe_thread is not None and _probe_result is None
+
+
 def _ensure_next_kernel() -> str:
     """Idempotently expose the bundled pdf2zh_next kernel on ``sys.path``.
 

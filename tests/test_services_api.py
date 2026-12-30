@@ -44,6 +44,18 @@ def fresh_service():
 
 def _client(monkeypatch, service=None):
 
+    # 默认把内核探测钉成「已定论」：真实 probe 会在后台 import 整个内核
+    # （~2.6s + sys.path 变更），在没有内核 submodule 的 CI 上还会失败，
+    # 让 health 相关单测又慢又不稳。需要验证探测语义的测试自行覆盖这两个函数。
+    import pdf2zh.babeldoc_next_adapter as _adapter
+
+    monkeypatch.setattr(
+        _adapter, "next_kernel_status", lambda: (True, None), raising=False
+    )
+    monkeypatch.setattr(
+        _adapter, "next_kernel_probe_pending", lambda: False, raising=False
+    )
+
     if service is not None:
 
         monkeypatch.setattr(
@@ -78,14 +90,47 @@ class TestHealthAndEngines:
         assert isinstance(body["tasks"], int)
 
     def test_health_reports_next_kernel(self, monkeypatch):
-        """内核缺失时 health 必须说清楚，否则「修复没生效」无从定位。"""
+        """内核不可用时 health 必须说清楚，否则「修复没生效」无从定位。"""
         import pdf2zh.babeldoc_next_adapter as adapter
 
         client = _client(monkeypatch)
+        monkeypatch.setattr(adapter, "next_kernel_status", lambda: (True, None))
+        monkeypatch.setattr(adapter, "next_kernel_probe_pending", lambda: True)
+        body = client.get("/api/health").json()
+        assert body["next_kernel"] is True
+        assert body["next_kernel_reason"] is None
+        # 浅结论阶段前端必须能看出「结论还没出」，否则会把目录存在当成可用。
+        assert body["next_kernel_probe_pending"] is True
+        monkeypatch.setattr(adapter, "next_kernel_probe_pending", lambda: False)
+        assert client.get("/api/health").json()["next_kernel_probe_pending"] is False
+        monkeypatch.setattr(
+            adapter, "next_kernel_status", lambda: (False, "No module named 'tomlkit'")
+        )
+        body = client.get("/api/health").json()
+        assert body["next_kernel"] is False
+        assert "tomlkit" in body["next_kernel_reason"]
+
+    def test_next_kernel_probe_caches_the_import_error(self, monkeypatch):
+        """只看目录会在打包版上说谎：深探测必须把 import 失败原因带出来。"""
+        import importlib
+
+        import pdf2zh.babeldoc_next_adapter as adapter
+
+        monkeypatch.setattr(adapter, "_probe_result", None)
+        monkeypatch.setattr(adapter, "_probe_thread", None)
         monkeypatch.setattr(adapter, "is_next_kernel_available", lambda: True)
-        assert client.get("/api/health").json()["next_kernel"] is True
-        monkeypatch.setattr(adapter, "is_next_kernel_available", lambda: False)
-        assert client.get("/api/health").json()["next_kernel"] is False
+
+        def boom(_name):
+            raise ModuleNotFoundError("No module named 'tomlkit'")
+
+        monkeypatch.setattr(importlib, "import_module", boom)
+        ok, reason = adapter.probe_next_kernel()
+        assert ok is False
+        assert "tomlkit" in reason
+        # 第二次调用走缓存，不会再 import（也不会再记日志）
+        assert adapter.probe_next_kernel()[1] == reason
+        status = adapter.next_kernel_status()
+        assert status[0] is False and "tomlkit" in status[1]
 
     def test_engines_registry_and_masking(self, monkeypatch):
 

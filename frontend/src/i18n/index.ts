@@ -257,7 +257,8 @@ const SPA_OVERLAY = {
       connect_failed: "连接本地翻译服务失败。请重启应用；若反复出现，请查看 %TEMP%\\pdf2zh-sidecar.log",
       connect_retry: "重试",
       legacy_pipeline:
-        "当前运行在 legacy BabelDOC 管线（内置 pdf2zh_next 内核缺失）：目录/重排/公式保护增强不会生效。请更新到最新安装包。",
+        "当前运行在 legacy BabelDOC 管线（内置 pdf2zh_next 内核不可用）：目录/重排/公式保护增强不会生效。请更新到最新安装包。",
+      legacy_pipeline_reason: "内核不可用原因：{{reason}}",
       backend_unreachable:
         "本地翻译服务不可达（HTTP {{status}}）。请确认 API 服务正在运行；桌面版可重启应用后重试。",
       download_save_as: "另存为…",
@@ -515,7 +516,8 @@ const SPA_OVERLAY = {
         "Failed to reach the local translation service. Please restart the app; if it persists, check %TEMP%\\pdf2zh-sidecar.log",
       connect_retry: "Retry",
       legacy_pipeline:
-        "Running on the legacy BabelDOC pipeline (bundled pdf2zh_next kernel missing): TOC/reflow/formula-protection enhancements are inactive. Please update to the latest installer.",
+        "Running on the legacy BabelDOC pipeline (bundled pdf2zh_next kernel unusable): TOC/reflow/formula-protection enhancements are inactive. Please update to the latest installer.",
+      legacy_pipeline_reason: "Kernel unavailable because: {{reason}}",
       backend_unreachable:
         "The local translation service is unreachable (HTTP {{status}}). Make sure the API is running, or restart the desktop app and retry.",
       download_save_as: "Save as…",

@@ -4042,6 +4042,7 @@ class RuntimeService:
         try:
             result_files = None
             engine_label = "BabelDOC (pdf2zh_next kernel)"
+            used_kernel = False
             if _next_runner is not None:
                 try:
                     with engine_task(task_id, "babeldoc"):
@@ -4071,6 +4072,8 @@ class RuntimeService:
                         exc,
                     )
                     result_files = None
+                else:
+                    used_kernel = result_files is not None
             if result_files is None:
                 engine_label = "BabelDOC (legacy layout engine)"
                 with engine_task(task_id, "babeldoc"):
@@ -4091,6 +4094,16 @@ class RuntimeService:
                         ocr_mode=ocr_mode,
                         glossary_files=glossary_files,
                     )
+            # 「到底跑了哪条管线」的唯一直接证据：两条路径的日志前缀不同
+            # （pdf2zh_next.* vs pdf2zh.high_level），内核静默失败时只看日志很容易
+            # 误判成「修复没生效」。这行放在**决策之后**打，才不会在回落场景里
+            # 谎报 via kernel。
+            if used_kernel:
+                logger.info(
+                    "[task=%s] engine %r via bundled pdf2zh_next kernel",
+                    task_id,
+                    request.engine,
+                )
         except BabeldocNotInstalledError as exc:
             self._fail_file(task_id, exc, total_files=total_files)
             return

@@ -20,9 +20,10 @@
 | R-04 | 目录条目与作者行被 BabelDOC 合并成一条 `PdfLine` → 保护失效 | **P1** | 978 书目录页 | 点线丢失、页码粘连、条目顺序改变 | `pdf2zh/toc.py`、`pdf2zh/babeldoc_toc_protect.py` |
 | R-05 | ONNX 回退 CPU 时告警把「请求的 provider」当「生效的 provider」打印 | **P1** | 每次启动 | 排障被误导；打包版根本没有 CUDA provider DLL | `pdf2zh/doclayout.py`、spec |
 | R-06 | 日志编码错乱：全部中文按 cp936 落盘，ORT 原始 stderr 是 UTF-16LE 字节 | **P1** | 79 行 | 告警不可读，真实原因（缺 DLL）被截断 | `deploy/pdf2zh_sidecar.py`、`frontend/src-tauri/src/main.rs` |
-| R-07 | legacy 管线没有表格解析 → 多列表格被当正文合并翻译 | **P2** | `4e10d814` p204 | 表格内容变成乱码短句 | `pdf2zh/babeldoc_adapter.py`（R-02 落地后重评） |
-| R-08 | `...` 省略号被当普通文本翻译成 `。。。` | **P2** | 129 处/41 处 | 目录点线、引用省略号失真 | `_Pdf2zhBabeldocTranslator.translate` |
-| R-09 | 中英混排行（保留公式的斜体英文串 + 失败段落） | **P2** | 19/9/28 行 | 局部未译 | R-03/R-02 落地后复测 |
+| R-07 | legacy 管线没有表格解析 → 多列表格被当正文合并翻译 | **P2** | `4e10d814` p204 | 表格内容变成乱码短句（**已复评：内核管线结构完好，残留仅单元格内缩写误译**，见 §5） | `pdf2zh/babeldoc_adapter.py`（不改） |
+| R-08 | `...` 省略号被当普通文本翻译成 `。。。` | **P2** | 129 处/41 处 | 目录点线、引用省略号失真（**已复评：内核产物 `。。。` 计数 0**，见 §5） | — |
+| R-09 | 中英混排行（保留公式的斜体英文串 + 失败段落） | **P2** | 19/9/28 行 | 局部未译（**已复评：现存混排均为引用/缩写保留**，见 §5） | — |
+| R-13 | 冻结包内核缺第三方依赖（`tomlkit`）+ `/api/health` 只做浅探测而「报平安」 | **P0** | 整条内核管线 | 目录/重排修复在安装版上依然全程不生效，且界面显示正常 | `deploy/pdf2zh-api-sidecar.spec`、`babeldoc_next_adapter.py`、`services/api.py`、前端横幅、`pyproject.toml` |
 | R-10 | `skipping TOC migration for "use_alternating_pages_dual"` | — | — | **已确认非缺陷**（本仓库自己的书签重建覆盖了它，dual 164 条与原书一致） | — |
 | R-11 | `MuPDF error: format error: Unsupported name table format` | — | — | **已确认非缺陷**（字形探针 0 个 U+FFFD） | — |
 | R-12 | `(Attempt 1/3)` × 50 与 65 条 WARNING | **P1** | 与 R-03 同源 | 重试风暴拖慢整批 | `translator.py` 重试/限流计数 |
@@ -406,33 +407,96 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
 
 ---
 
-## 5. P2 问题（R-02 落地后再复评）
+### R-13（复测中新发现）冻结包内核缺依赖 + `/api/health` 的「假绿」
 
-### R-07 表格被当正文
+- 证据（第一轮重建的安装版 sidecar，同一时段）：`GET /api/health` 返回
+  `{"status":"ok","tasks":0,"next_kernel":true}`，前端不显示横幅；提交一个
+  `parse_engine=babeldoc` 的任务，日志却是
 
-- 证据：`4e10d814.pdf` p204 出现 `过期。第1组`、`8 大型健康型1` 这类合并乱码。
-- 根因：legacy 路径 `YadtConfig` 未启用表格解析（`table_model` 未设置，
-  `TableParser` 阶段被移除），多列对齐文本被拼成一段再翻译。
-- 落点：`pdf2zh/babeldoc_adapter.py`（`YadtConfig` 构造处）。
-- 方案：当检测到可用表格模型 checkpoint 时设 `table_model`；否则**每条任务只告警
-  一次**「本任务未启用表格解析，表格可能被合并翻译」。R-02 落地后内核管线默认有
-  表格解析，先复评是否仍需改这里。
+  ```
+  [task=...] pdf2zh_next kernel unavailable for engine 'google'
+  (pdf2zh_next kernel / BabelDOC engine not available: No module named 'tomlkit')
+  ```
 
-### R-08 `...` → `。。。`
+  ⇒ 两条独立缺陷叠在一起：**内核真的跑不起来**，而**健康探针说一切正常**。
 
-- 证据：`4e10d814` 129 处、`978` mono 41 处。
-- 根因：省略号/点线是普通字符，送进 Google 后按中文标点习惯变成全角句号连串。
-- 落点：`pdf2zh/babeldoc_adapter.py::_Pdf2zhBabeldocTranslator.translate`。
-- 方案：把连续 ≥3 个 `.` 或 `…` 的 run 与前后的公式占位一起做占位符保护，翻译后
-  原样还原；只在 run 两侧无字母时生效，避免破坏 `...` 作为代码/公式的一部分。
+- 根因 1（打包）：内核是「运行期按路径 `sys.path.insert` + `import pdf2zh_next`」
+  引入的，PyInstaller 的静态 modulegraph 看不到这棵子树，`pdf2zh_next.config.model`
+  的顶层依赖 `tomlkit` 没进 `_internal`。R-02 的构建断言只校验**文件是否在**，
+  所以「38 个内核文件齐全 + 缺依赖」照样出包。
+- 根因 2（可观测性）：`is_next_kernel_available()` 只看
+  `os.path.isdir(kernel/pdf2zh_next)`，于是「目录在、缺依赖」这种真实故障在
+  `/api/health` 与前端横幅上表现为一切正常；任务层回落 legacy 也只留一条 INFO。
+- 修复：
+  - `deploy/pdf2zh-api-sidecar.spec`：`_NEXT_KERNEL_HIDDEN = ('tomlkit','deepl',
+    'tencentcloud','xinference_client')` 写入 `hiddenimports`，并在构建期断言这些
+    依赖在打包环境可 `find_spec`（缺了直接 abort，不再产出「看起来正常」的包）。
+  - `pyproject.toml`：显式声明 `tomlkit`（此前只靠传递依赖；内核 config 直接
+    import 它，属未声明的直接依赖）。
+  - `pdf2zh/babeldoc_next_adapter.py`：`probe_next_kernel()` 真的 import 一次
+    `pdf2zh_next.high_level`，结果缓存成 `(ok, reason)`；`next_kernel_status()`
+    首次调用立刻返回浅结论并**在后台线程**跑深探测（约 2.6s，不拖 health），
+    `next_kernel_probe_pending()` 供前端知道「结论还没出」。
+  - `pdf2zh/services/api.py`：`/api/health` 增加 `next_kernel_reason` 与
+    `next_kernel_probe_pending`；不可用时 WARNING 带上具体原因。
+  - `frontend/src/theme/AppShell.tsx` + `api/endpoints.ts` + `i18n/index.ts`：
+    横幅显示原因（`内核不可用原因：No module named 'tomlkit'`），并在
+    `probe_pending` 期间继续轮询——不再把「浅结论 true」当定论。
+  - `pdf2zh/services/runtime_service.py`：正向证据补一条
+    `engine %r via bundled pdf2zh_next kernel`；回落方向本来就有带原因的 INFO。
+- 回归测试：`tests/test_services_api.py::test_health_reports_next_kernel`（三字段 +
+  原因透传）、`::test_next_kernel_probe_caches_the_import_error`（深探测把 import
+  失败原因缓存下来、第二次不再 import）；
+  `tests/test_sidecar_bundle_completeness.py::test_spec_declares_kernel_third_party_deps`。
+- 验收判据（写进本轮必测项，替换掉「`next_kernel` 为 true 即可」的弱判据）：
+  1. 进程起来后第二次 `/api/health` 必须 `next_kernel_reason == null`
+     且 `next_kernel_probe_pending == false`；
+  2. 任一 BabelDOC 任务日志必须出现
+     `engine 'google' via bundled pdf2zh_next kernel`，且**不出现**
+     `pdf2zh_next kernel unavailable`。
 
-### R-09 中英混排行
+---
 
-- 证据：19/9/28 行（13/7/23 页），典型 `对于每个 B →Mn。 Hence, a 2-positive unital mapping satisfies the ...`（保留公式的
-  `Noto Serif Italic` 斜体串未译）。
-- 根因：公式/斜体保留通道按「不是文本」保守保留整串；叠加 R-03 漏译段落。
-- 方案：先吃 R-03/R-02 收益，再复测；仅当混排行仍 >5 时才在
-  `babeldoc_formula_protect.py` 加「块内 ≥2 个拉丁单词 + 无数学运算符 → 放开翻译」。
+## 5. P2 问题（已在 R-02/R-13 落地后的内核产物上复评）
+
+> 复评方式：用**重建后的安装版 sidecar**（内核管线，`next_kernel` 深探测通过）对
+> 同一本真书 `978-3-031-87715-5.pdf`（296 页）跑 `page_range=6,7,183,184`、
+> `engine=google`，把产物与 legacy 基线逐页对照。日志证据：
+> `engine 'google' via bundled pdf2zh_next kernel`、`google translate call count: 102`、
+> `Peak memory usage: 1683.54 MB`、`cost: 129.2`（4 页）。
+
+### R-07 表格被当正文 —— **结论：结构缺陷不成立（内核管线已解决），残留为翻译质量问题**
+
+- legacy 证据（保留在案）：`4e10d814.pdf` p204 出现 `过期。第1组`、`8 大型健康型1`
+  这类合并乱码（多列文本被拼成一段再翻译）。
+- 内核复评（p183 `Table 9.1`，术语两列）：**表头与单元格结构完整保留**
+  （`Term` / `定义` 两列、每条术语与定义各占一行、顺序不变），未见 legacy 的
+  合并乱码。
+- 残留（P2，不在布局修复范围）：单元格内**孤立缩写被无上下文翻译** ——
+  `Co-RAF` 被译成「联合英国皇家空军」、`RAF` 被译成「英国皇家空军」，
+  而同一页正文里的 `RAF` 保持原样。这是「单元格文本脱离上下文送 MT」的质量问题，
+  与表格解析/布局无关。
+- 处置：不改布局代码；后续可在 glossary/术语表层面加「单元格内全大写缩写不译」的
+  规则（与 R-09 的引用保护共用同一套判定）。
+
+### R-08 `...` → `。。。` —— **结论：已不成立**
+
+- legacy 证据：`4e10d814` 129 处、`978` mono 41 处 `。。。`。
+- 内核复评：同一本书 p6/p7 的目录点线**原样保留**（`...........`），页码列不受影响；
+  p184 页眉 `...in the. . .` 变成中文省略号 `……`（正确排版），全文件
+  `。。。` 计数 **0**（`……` 1 处）。
+- 结论：内核管线的点线/省略号不再被 Google 折成全角句号连串；无需再改。
+
+### R-09 中英混排行 —— **结论：legacy 形态不成立，现存混排均为「按设计保留」**
+
+- legacy 证据：19/9/28 行，典型 `对于每个 B →Mn。 Hence, a 2-positive unital mapping ...`
+  （保留公式的整串斜体未译，而句子其余部分已译）。
+- 内核复评：p6/p183/p184 上检出的混排行分别是 1 / 12 / 6 行，逐条核对全部是
+  **引用与缩写保留**（`（Gabora & Steel，2017）`、`Hordijk 等人，2012`、
+  `RAF`/`maxRAF`/`subRAF`、`Physis 和 Nomos`），整句已译且语义连贯，
+  未出现 legacy 那种「半句英文半句中文」的断裂。
+- 结论：保留引用/缩写是期望行为，legacy 断裂形态不复现；不改代码。
+
 
 ---
 
@@ -444,6 +508,8 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
 | `MuPDF error: format error: Unsupported name table format` | 字体子集化警告；三份产物全页字形探针 U+FFFD = 0。 |
 | `Found title paragraph: Stochastic Par tial ...` | BabelDOC 字符拼接在 kerning 间隙插空格（`Par tial`/`Introduc tion`）。属上游文本重建，标题识别本身正确；不属排版缺陷。 |
 | 几何重叠 | `geom_audit` 的重叠多数是空块，真实重叠只剩目录页与公式文本（R-04 覆盖）。 |
+| `POST /api/tasks` 带 `source_path` 返回 403 | **安全设计**：无 token 的本机模式只信任上传临时目录 / 词表目录 / `PDF2ZH_ALLOWED_SOURCE_DIRS`，其余路径需走 multipart 上传（`_validate_source_path`）。复测脚本改为 multipart 后一切正常。 |
+| `GET /api/tasks/{id}` 的 `artifacts` 为 `null` | 不是丢产物：产物列表在独立端点 `GET /api/tasks/{id}/artifacts`（桌面端就走这条），本次实测返回 mono/dual 两个文件。 |
 
 ---
 
@@ -457,7 +523,8 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
 | 4 | R-05/R-06 可观测性 | 打包日志中文可读、ONNX 消息自洽 |
 | 5 | R-02 内核打包 + 重建 sidecar/NSIS | 指纹含 `pdf2zh_next` 55 模块；日志无 `kernel unavailable` |
 | 6 | 真实重跑两次任务的产品级留档 | 段落失败仅剩 Google 5xx/代理不可用；目录页无破损；书签数不降 |
-| 7 | R-07/R-08/R-09 复评 | 指标不劣于 §2.4，再决定是否动刀 |
+| 7 | R-07/R-08/R-09 复评 | 指标不劣于 §2.4，再决定是否动刀（结论见 §5：三条均不需改代码） |
+| 8 | R-13 内核依赖 + 深探测 | 重建后 `/api/health` 第二次起 `next_kernel_reason == null`、`probe_pending == false`；真实任务日志出现 `via bundled pdf2zh_next kernel` 且无 `kernel unavailable`（实测见 §8.4） |
 
 **回退**：R-02 若在内核管线引入回归，用 `--parse-engine babeldoc`（或前端「解析引擎」
 切 legacy）即可回到本次两次真实翻译的路径；R-04 保留
@@ -472,13 +539,14 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
 | 编号 | 状态 | 落点 | 回归测试 |
 | --- | --- | --- | --- |
 | R-01 | 已落地 | `pdf2zh/atomic_state.py`（新）：`replace_with_retry` / `write_text_atomic`；`endpoint_health._write_state`、`rate_limit._write_state` 改用；`rate_limit._lock` 抢锁失败降级为无锁（`_LOCK_DEADLINE=15s`），不再抛 `Errno 13` | `tests/test_state_file_race.py`（5 条：重试成功、永久失败不抛、状态原子写、锁失败降级） |
-| R-02 | 已落地（打包 + 可观测性） | `deploy/pdf2zh-api-sidecar.spec`：`_collect_next_kernel_datas()` 把 `pdf2zh_next/` 运行期子树（38 文件）作为 `datas` 打进 `pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next`，构建期硬断言；`/api/health` 返回 `next_kernel`（仅文件系统/包探测，不 import 内核），首次健康检查打一条 WARNING + 前端常驻横幅 | `tests/test_sidecar_bundle_completeness.py::TestNextKernelIsBundled`（4 条）；`tests/test_services_api.py::test_health_reports_next_kernel` |
+| R-02 | 已落地（打包 + 可观测性） | `deploy/pdf2zh-api-sidecar.spec`：`_collect_next_kernel_datas()` 把 `pdf2zh_next/` 运行期子树（38 文件）作为 `datas` 打进 `pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next`，构建期硬断言；`/api/health` 返回 `next_kernel`（**R-13 已升级为后台深探测**），首次健康检查打一条 WARNING + 前端常驻横幅 | `tests/test_sidecar_bundle_completeness.py::TestNextKernelIsBundled`（4 条）；`tests/test_services_api.py::test_health_reports_next_kernel` |
 | R-03 | 已落地 | `translator.py`：`_env_seconds`、`HTTP_TIMEOUT=(connect 10s, read 30s)`（`PDF2ZH_HTTP_CONNECT_TIMEOUT` / `PDF2ZH_HTTP_READ_TIMEOUT` 可覆盖）、`_classify_request_error`；Google `do_translate` 重试扩展到 `Timeout`/`ConnectionError`（`ProxyError` 是其子类），`(Attempt x/3)` 逐次尝试改 DEBUG | `tests/test_translator.py`：`test_google_read_timeout_is_retried_then_succeeds`、`test_google_connect_timeout_logs_phase_hint`、`test_google_all_endpoints_unreachable_raises_transport_error`（重试次数断言） |
 | R-04 | 已落地 | `toc.py`：`_TOC_PAGE_TOK`/`_TOC_SPACE_PAGE_RE`/`_score_toc` 支持 `[A-Za-z]\d{1,3}`（`C1`/`A2`）；`babeldoc_toc_protect.py`：`_split_merged_toc_line` 支持单条目 + 作者尾、折行标题续行、白名单头（`Correction to:`/`Index`/…）、非锚定头定位；三件套输出（标题行/点线页码公式/作者尾行）；`_try_protect_merged_line` 单条目也走保护 | `tests/test_babeldoc_toc_protect.py`：23 条（含 `C1`、`Correction to:`、单条 + 作者尾、续行、作者尾后接 `Index`、一行两条不吞并） |
 | R-05 | 已落地 | `doclayout.py`：`_execution_effective_providers()` 只保留执行级可用 provider（`_exec_gpu_providers()` 求交），日志同时打印 `registered` 与 `execution-effective`；缺 `onnxruntime_providers_cuda.dll` 时在 CUDA 告警里追加一行明确提示 | `tests/test_doclayout.py::TestBackendResolution::test_execution_effective_providers_strips_registered_but_dead_gpu` |
 | R-06 | 已落地 | `deploy/pdf2zh_sidecar.py::configure_stdio_encoding()`（`reconfigure(encoding="utf-8")` + `PYTHONUTF8`/`PYTHONIOENCODING`）；`frontend/src-tauri/src/main.rs`：两条拉起路径都注入 UTF-8 env；`log_tail` 改按字节读 + lossy 解码 + 去 NUL/ANSI（`normalize_log_text`） | `tests/test_sidecar_bundle_completeness.py::TestSidecarStdioIsUtf8`（4 条）；Rust `cargo fmt --check` / `clippy -D warnings` / `cargo test` |
 | R-12 | 已落地 | `translator.py`：逐次重试 DEBUG、最终失败在 `_translate_and_store` 打一条带分类的 WARNING；限流 fail-fast 只统计真实 429/CAPTCHA（`_record_rate_limit`），传输超时不再进限流计数 | 同上（`test_google_connect_timeout_logs_phase_hint` 断言不再出现 `(Attempt` 且不出现「被限流」） |
-| R-07/R-08/R-09 | **待复评（未动刀）** | 三者都是 legacy 管线的产物级现象；R-02 落地后需在内核管线产物上复测再决定 | — |
+| R-07/R-08/R-09 | **已复评结案（不改代码）** | R-07：内核产物表格结构与顺序完好，残留只是单元格内孤立缩写被无上下文翻译（翻译质量问题）；R-08：内核产物 `。。。` 计数 0、点线原样保留；R-09：现存混排全部是引用/缩写保留，legacy 断裂形态不复现。证据见 §5 | — |
+| R-13 | 已落地（复测中新发现） | `deploy/pdf2zh-api-sidecar.spec`：`_NEXT_KERNEL_HIDDEN` 写入 `hiddenimports` + 构建期 `find_spec` 断言；`pyproject.toml` 声明 `tomlkit`；`babeldoc_next_adapter.probe_next_kernel/next_kernel_status/next_kernel_probe_pending`（后台真 import 一次并缓存原因）；`/api/health` 增加 `next_kernel_reason`/`next_kernel_probe_pending`；前端横幅显示原因并在 pending 期间继续轮询；`runtime_service` 补正向证据日志 | `tests/test_services_api.py`（health 三字段 + 探测缓存 import 失败原因）、`tests/test_sidecar_bundle_completeness.py::test_spec_declares_kernel_third_party_deps` |
 | R-10/R-11 | 非缺陷 | 不改 | — |
 
 ### 8.1 R-04 真实数据复核
@@ -494,7 +562,7 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
   折行续行）并断言切出的 title/page/tail 区间；`_protect_toc_lines_in_page` 端到端
   断言段落按原顺序拆成「标题 / 点线页码公式 / 作者尾」。
 
-### 8.2 打包产物实测结果（已验证）
+### 8.2 第一轮打包实测（判据全 PASS，但内核其实没跑起来）
 
 重建命令：`powershell -ExecutionPolicy Bypass -File script\build-tauri.ps1`
 （PyInstaller onedir → `binaries/pdf2zh-api-sidecar/` → tar+zstd → `tauri build`），
@@ -515,8 +583,17 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
 | 新日志编码 | 14 行 / 0 行非法 UTF-8 / 0 行仅 GBK 可解 / 0 处 `??????` |
 | ONNX provider 日志 | `ONNX Runtime providers: ['CPUExecutionProvider'] (execution-effective: ['CPUExecutionProvider'])`，不再出现「fell back to CPU + effective CUDA」 |
 
-启动安装版（`%LOCALAPPDATA%\PDFMathTranslate\pdf2zh-desktop.exe`）后 sidecar 正常起、
-`layout model prewarmed in 3.1s`、`next_kernel=True`，前端不再显示 legacy 横幅。
+**但这张表全部 PASS 并不能证明内核可用**：同一时段提交一个真实任务，日志是
+
+```
+[task=...] pdf2zh_next kernel unavailable for engine 'google'
+(pdf2zh_next kernel / BabelDOC engine not available: No module named 'tomlkit')
+```
+
+于是本轮把判据升级为「真的跑通内核」，并新增 R-13（见 §4 末）：
+spec 显式 `hiddenimports` 内核依赖 + 构建期断言；`/api/health` 深探测
+（后台真 import 一次）+ `next_kernel_reason` / `next_kernel_probe_pending`；
+前端横幅带原因；任务层补一条正向证据日志。
 
 > 首轮重建在 spec 的构建断言处 abort：`utils/__init__.py` 不存在 —— `utils/` 与
 > `translator/translator_impl/` 都是 namespace 包。断言已改为真实存在的文件
@@ -534,4 +611,48 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
   `test` job 由「Check if running in main repository」门控，在 fork 上被 **skipped**；
   push 到 fork `main` 实际只跑 `black.format.yml`。完整 pytest 必须手动
   dispatch `fork-test`（需 `gh` 登录）。因此本轮以本地全量 `pytest tests` 为准。
+
+### 8.4 第二轮打包实测（R-13 修复后：内核真正跑通）
+
+同一条重建命令，产物：
+
+- 安装包 `PDFMathTranslate_1.9.16_x64-setup.exe` **191,538,147 字节**，
+  SHA256 `08EAB3BFED7F0D14F8DF62DDDA87AFADD62268D72DD3E8321DB49B8935AE8F82`
+  （比第一轮 +305,374 字节：新增 `tomlkit`/`deepl`/`tencentcloud`/`xinference_client`
+  四个 hiddenimport）。这份是**最终重建**：内核证据日志 `via bundled pdf2zh_next
+  kernel` 被移到「管线决策之后」打印（回落场景不再谎报），其余与上一份逐字节等价。
+- 静默安装（`/S`，exit 0）后 `_internal/pdf2zh/kernel/.../pdf2zh_next` 仍是 38 文件；
+  `_internal/tomlkit` 目录**不存在属正常**（纯 Python 模块进 PYZ，不进 `_internal/`），
+  真正的判据只能是「跑一次 import」。
+
+探针 1 —— 深探测（`%TEMP%\opencode\fpcheck\installed_kernel_health.py`）：
+
+| 判据 | 实测 |
+| --- | --- |
+| `/api/health` 第 1/2 次 | `next_kernel=true, reason=null, probe_pending=true`（浅结论，前端继续轮询） |
+| `/api/health` 第 3 次 | `next_kernel=true, reason=null, probe_pending=false`（深探测完成） |
+| 日志 | `pdf2zh_next kernel import verified`；无 `kernel unavailable` / `cannot be imported here` |
+
+探针 2 —— 真实任务 A（内置 1 页样例 `translate.cli.plain.text.pdf`，`parse_engine=babeldoc`）：
+
+- `task_c75c74e2b68e`、`status=completed`、`diagnostic_summary: BabelDOC (pdf2zh_next kernel)`
+- 日志时序证明「决策后打」：任务 07:16:25 起跑、07:16:49 `engine 'google' via bundled
+  pdf2zh_next kernel`、随后 `google translate call count: 3`（缓存命中 2）；无回落行
+- 产物 zip 189,205 字节（mono 42,255 / dual 152,091，上一份构建同一路径的实测）
+
+探针 3 —— 真实任务 B（真书 `978-3-031-87715-5.pdf`，296 页，
+`page_range=6,7,183,184`，`engine=google`；在上一份二进制上跑，内核/依赖与本份一致）：
+
+- 日志 `engine 'google' via bundled pdf2zh_next kernel`；**无** `kernel unavailable`
+- R-04 在真实数据上生效：`BabelDOC TOC protect: split line ...` 13 条 +
+  `BabelDOC TOC protect (merged): entry ...` 5 条
+- `google translate call count: 102`、`cost: 129.2 s`、`Peak memory usage: 1683.54 MB`
+- 产物 `....zh.mono.pdf` 5,284,567 字节 / `....zh.dual.pdf` 7,668,931 字节（296 页）
+- 目录页 p6/p7 实测：号段 `1..16` 与页码、点线、作者行全部保留，标题已译；
+  `Correction to:` → `更正：`、页码 `C1` 保留；`Index` → `索引`
+- 表格页 p183 结构完好、`。。。` 计数 0（R-07/R-08 复评依据，见 §5）
+
+> 结论：安装版现在真的跑在内核管线上（不再是「health 说 true、任务跑 legacy」的假绿）。
+> 判据也从「`next_kernel` 为 true」升级为「`next_kernel_reason == null` +
+> 任务日志出现 `via bundled pdf2zh_next kernel`」。
 
