@@ -307,6 +307,37 @@ class TestBackendResolution(unittest.TestCase):
         self.assertIn("fell back to CPU", fmt)
         self.assertTrue(any("onnxruntime-gpu" in str(p) for p in args))
 
+    def test_execution_effective_providers_strips_registered_but_dead_gpu(self):
+        """``session.get_providers()`` 会照常列出创建失败的 CUDA provider。
+
+        真实日志自相矛盾：``fell back to CPU (requested [...]; effective
+        ['CUDAExecutionProvider'])`` —— 打包版缺 onnxruntime_providers_cuda.dll，
+        会话实际只有 CPU，但注册列表仍带 CUDA。真伪必须由执行级探测求交。
+        """
+        from pdf2zh.doclayout import _execution_effective_providers
+
+        with patch("pdf2zh.doclayout._exec_gpu_providers", return_value=set()):
+            self.assertEqual(
+                _execution_effective_providers(
+                    ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                ),
+                ["CPUExecutionProvider"],
+            )
+            self.assertEqual(
+                _execution_effective_providers(["CUDAExecutionProvider"]),
+                ["CPUExecutionProvider"],
+            )
+        with patch(
+            "pdf2zh.doclayout._exec_gpu_providers",
+            return_value={"CUDAExecutionProvider"},
+        ):
+            self.assertEqual(
+                _execution_effective_providers(
+                    ["CUDAExecutionProvider", "CPUExecutionProvider"]
+                ),
+                ["CUDAExecutionProvider", "CPUExecutionProvider"],
+            )
+
     def test_has_gpu_provider(self):
         from pdf2zh.doclayout import has_gpu_provider
 

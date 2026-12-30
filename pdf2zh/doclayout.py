@@ -303,6 +303,13 @@ def warn_gpu_session_fallback(
             "CUDA; on Windows you can also use DirectML ('dml') without a CUDA "
             "toolkit."
         )
+        if not _cuda_provider_dll_present():
+            hint += (
+                " This build ships no onnxruntime_providers_cuda.dll (the "
+                "packaged sidecar excludes GPU provider binaries on purpose); "
+                "download the matching provider in Settings → GPU provider, then "
+                "restart the app."
+            )
     else:
         hint = (
             "the DirectML/Azure provider could not be initialized at session "
@@ -545,6 +552,35 @@ def _exec_gpu_providers() -> set[str]:
                 logger.debug("GPU provider %r probe failed", name, exc_info=True)
     _EXEC_GPU_PROVIDERS = result
     return result
+
+
+def _cuda_provider_dll_present() -> bool:
+    """``onnxruntime/capi`` 下是否存在 CUDA provider 原生库（打包版刻意不随包发）。"""
+    try:
+        import onnxruntime  # noqa: PLC0415 -- 可选依赖
+
+        capi = os.path.join(os.path.dirname(onnxruntime.__file__), "capi")
+        return os.path.isfile(os.path.join(capi, "onnxruntime_providers_cuda.dll"))
+    except Exception:  # noqa: BLE001 -- 无 onnxruntime 时按缺失处理
+        return False
+
+
+def _execution_effective_providers(session_providers: list[str]) -> list[str]:
+    """把「注册了但实际不可执行」的 GPU provider 从 ``session.get_providers()`` 剔除。
+
+    真实故障（桌面端日志）：打包版缺 ``onnxruntime_providers_cuda.dll``，
+    ORT 创建会话时回退 CPU，但 ``session.get_providers()`` 仍列出
+    ``CUDAExecutionProvider``，于是告警打印
+
+        fell back to CPU (requested [...]; effective ['CUDAExecutionProvider'])
+
+    自相矛盾、误导排障。真伪只能靠执行级探测（``_exec_gpu_providers``）判定。
+    """
+    usable = _exec_gpu_providers()
+    effective = [
+        p for p in session_providers if p == "CPUExecutionProvider" or p in usable
+    ]
+    return effective or ["CPUExecutionProvider"]
 
 
 def _executable_alternative_providers(backend: str) -> tuple[str, list[str]] | None:
@@ -1250,8 +1286,13 @@ class OnnxModel(DocLayoutModel):
             raise
         if cache_holder is not None and cache_holder.state == "busy":
             cache_holder.publish()
-        effective = self.model.get_providers()
-        logger.info("ONNX Runtime providers: %s", effective)
+        registered = self.model.get_providers()
+        effective = _execution_effective_providers(registered)
+        logger.info(
+            "ONNX Runtime providers: %s (execution-effective: %s)",
+            registered,
+            effective,
+        )
         _check_session_fallback(_preferred_backend, providers, effective)
 
     @staticmethod
