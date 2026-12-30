@@ -96,12 +96,21 @@ _NEXT_KERNEL_DEST = "pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next"
 for _required in (
     _NEXT_KERNEL_PKG / "__init__.py",
     _NEXT_KERNEL_PKG / "high_level.py",
+    _NEXT_KERNEL_PKG / "const.py",
     _NEXT_KERNEL_PKG / "translator" / "__init__.py",
-    _NEXT_KERNEL_PKG / "utils" / "__init__.py",
+    _NEXT_KERNEL_PKG / "translator" / "translator_impl" / "google.py",
+    _NEXT_KERNEL_PKG / "config" / "__init__.py",
+    _NEXT_KERNEL_PKG / "utils" / "asynchronize" / "__init__.py",
+    _NEXT_KERNEL_PKG / "gui_translation.yaml",
 ):
     if not _required.is_file():
         raise SystemExit(f"pdf2zh_next kernel incomplete (missing {_required})")
-for _required_dir in (_NEXT_KERNEL_PKG / "assets", _NEXT_KERNEL_PKG / "config"):
+for _required_dir in (
+    _NEXT_KERNEL_PKG / "assets",
+    _NEXT_KERNEL_PKG / "config",
+    _NEXT_KERNEL_PKG / "translator",
+    _NEXT_KERNEL_PKG / "translator" / "translator_impl",
+):
     if not _required_dir.is_dir():
         raise SystemExit(f"pdf2zh_next kernel incomplete (missing {_required_dir})")
 

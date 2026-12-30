@@ -352,6 +352,26 @@ class TestNextKernelIsBundled(unittest.TestCase):
         text = SPEC.read_text(encoding="utf-8")
         self.assertIn("pdf2zh_next kernel incomplete", text)
         self.assertIn('_NEXT_KERNEL_PKG / "high_level.py"', text)
+        # ``utils/``、``translator/translator_impl/`` 是 namespace 包（没有
+        # ``__init__.py``）：这里曾把 ``utils/__init__.py`` 写进构建断言，
+        # 结果打包在第一步就 abort。断言必须是**真实存在**的运行期文件。
+        self.assertNotIn('_NEXT_KERNEL_PKG / "utils" / "__init__.py"', text)
+        self.assertIn(
+            '_NEXT_KERNEL_PKG / "translator" / "translator_impl" / "google.py"', text
+        )
+        self.assertIn('_NEXT_KERNEL_PKG / "gui_translation.yaml"', text)
+
+    def test_spec_required_paths_all_exist(self):
+        """spec 里 ``_NEXT_KERNEL_PKG / "a" / "b.py"`` 每一段都必须能解析。"""
+        import re
+
+        pkg = REPO / "pdf2zh" / "kernel" / "PDFMathTranslate-next.git" / "pdf2zh_next"
+        text = SPEC.read_text(encoding="utf-8")
+        parts = re.findall(r'_NEXT_KERNEL_PKG /\s*((?:"[^"]+"(?:\s*/\s*)?)+)', text)
+        self.assertGreaterEqual(len(parts), 4)
+        for raw in parts:
+            rel = "/".join(re.findall(r'"([^"]+)"', raw))
+            self.assertTrue((pkg / rel).exists(), f"spec 断言的内核文件不存在：{rel}")
 
     def test_collector_excludes_docs_tests_and_caches(self):
         """整个目录 446 文件 / 17.4MB，运行期子树只有 38 文件 / 0.49MB。"""
