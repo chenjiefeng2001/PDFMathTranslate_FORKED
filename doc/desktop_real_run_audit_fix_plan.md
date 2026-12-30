@@ -494,12 +494,35 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
   折行续行）并断言切出的 title/page/tail 区间；`_protect_toc_lines_in_page` 端到端
   断言段落按原顺序拆成「标题 / 点线页码公式 / 作者尾」。
 
-### 8.2 仍需在打包产物上确认的两件事
+### 8.2 打包产物实测结果（已验证）
 
-1. 重建 sidecar + NSIS 后：`_internal/pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next/`
-   必须存在（38 文件/35 `.py`），`/api/health` 的 `next_kernel` 必须为 `true`。
-2. 新日志必须为 UTF-8（0 行 GBK 可解码、无 `??????`），且不再出现
-   `pdf2zh_next kernel unavailable`。这两项都属「构建后验证」，本文件给出判据。
+重建命令：`powershell -ExecutionPolicy Bypass -File script\build-tauri.ps1`
+（PyInstaller onedir → `binaries/pdf2zh-api-sidecar/` → tar+zstd → `tauri build`），
+产物：
+
+- 安装包 `frontend/src-tauri/target/release/bundle/nsis/PDFMathTranslate_1.9.16_x64-setup.exe`
+  （191,232,773 字节，SHA256 `31C19C844B209BE52642356C1EACF7D298249618B6179A0120D57E0F5E6C6C05`）
+- sidecar zip `frontend/src-tauri/binaries/pdf2zh-api-sidecar.zip`（179.9 MB）
+
+静默安装后跑 `%TEMP%\opencode\fpcheck\verify_installed_sidecar.py`，全部 PASS：
+
+| 判据 | 实测 |
+| --- | --- |
+| `_internal/pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next/` | 38 文件 / 35 `.py` / 0.49 MB，`__init__.py`、`high_level.py`、`translator\` 均在 |
+| 冻结 PYZ 里的 magicpdf 符号 | `_default_toc_measure`、`_block_toc_font_size`、`_plan_wrapped_layout`、`_wrapped_fits_after_shrink` 全在，`modules_missing: []` |
+| `GET /api/health` | `{"status":"ok","tasks":0,"next_kernel":true}` |
+| 首次健康检查日志 | `sidecar health check passed (first call; next_kernel=True)`，无 `kernel unavailable` |
+| 新日志编码 | 14 行 / 0 行非法 UTF-8 / 0 行仅 GBK 可解 / 0 处 `??????` |
+| ONNX provider 日志 | `ONNX Runtime providers: ['CPUExecutionProvider'] (execution-effective: ['CPUExecutionProvider'])`，不再出现「fell back to CPU + effective CUDA」 |
+
+启动安装版（`%LOCALAPPDATA%\PDFMathTranslate\pdf2zh-desktop.exe`）后 sidecar 正常起、
+`layout model prewarmed in 3.1s`、`next_kernel=True`，前端不再显示 legacy 横幅。
+
+> 首轮重建在 spec 的构建断言处 abort：`utils/__init__.py` 不存在 —— `utils/` 与
+> `translator/translator_impl/` 都是 namespace 包。断言已改为真实存在的文件
+> （`const.py`、`translator_impl/google.py`、`config/__init__.py`、
+> `utils/asynchronize/__init__.py`、`gui_translation.yaml`）+ 目录，并新增
+> `test_spec_required_paths_all_exist` 防止「断言写错把打包打死」。
 
 ### 8.3 复测中发现并修掉的既有红灯
 
