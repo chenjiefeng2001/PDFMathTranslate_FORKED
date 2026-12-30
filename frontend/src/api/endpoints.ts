@@ -6,7 +6,15 @@ import type { EngineInfo, GlossaryInfo, TaskState } from "./types";
 export const INGEST_BACKENDS = ["auto", "mineru", "marker", "jina"] as const;
 export type IngestBackend = (typeof INGEST_BACKENDS)[number];
 
-export function getHealth(): Promise<{ status: string; tasks: number }> {
+/**
+ * 就绪探针。``next_kernel`` 表示内置 pdf2zh_next 内核是否可用：false 时所有
+ * 任务都会回落到 legacy BabelDOC 管线（magicpdf 的目录/重排修复不生效）。
+ */
+export function getHealth(): Promise<{
+  status: string;
+  tasks: number;
+  next_kernel?: boolean;
+}> {
   return api().get("/api/health");
 }
 

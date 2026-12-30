@@ -557,12 +557,29 @@ def create_api_app(
     @app.get("/api/health")
     def health() -> Dict[str, Any]:
         nonlocal _health_first_call
+        # 内核可用性只做文件系统/包探测（不 import pdf2zh_next）：health 是桌面端
+        # 每 200ms 轮询的就绪探针，导入内核会把首屏拖慢数秒。
+        try:
+            from pdf2zh.babeldoc_next_adapter import is_next_kernel_available
+
+            next_kernel = bool(is_next_kernel_available())
+        except Exception:  # noqa: BLE001 -- 探测失败按不可用处理
+            next_kernel = False
         if _health_first_call:
             _health_first_call = False
-            logger.info("sidecar health check passed (first call)")
+            logger.info(
+                "sidecar health check passed (first call; next_kernel=%s)",
+                next_kernel,
+            )
+            if not next_kernel:
+                logger.warning(
+                    "pdf2zh_next kernel missing: every task will fall back to the "
+                    "legacy BabelDOC pipeline (magicpdf reflow/TOC fixes inactive)"
+                )
         return {
             "status": "ok",
             "tasks": len(svc.list_task_ids()),
+            "next_kernel": next_kernel,
         }
 
     # ── engines ───────────────────────────────────────────────────────────

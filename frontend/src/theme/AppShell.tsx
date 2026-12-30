@@ -1,6 +1,6 @@
 /** App 外观：antd 主题（亮/暗）+ Design Tokens 品牌色对齐 + 全局壳（头部/设置入口）。 */
 
-import { Button, ConfigProvider, Space, Spin, Typography, theme as antdTheme } from "antd";
+import { Alert, Button, ConfigProvider, Space, Spin, Typography, theme as antdTheme } from "antd";
 import { MoonOutlined, SettingOutlined, SunOutlined } from "@ant-design/icons";
 import zhCN from "antd/locale/zh_CN";
 import enUS from "antd/locale/en_US";
@@ -122,6 +122,36 @@ export function AppShell({ children }: { children: ReactNode }) {
   // 按钮标签仍是旧语言、ConfigProvider 的 antd 内置文案也停在旧语言。
   const lang: Lang = (i18n.resolvedLanguage as Lang) || currentLang();
   const [settingsOpen, setSettingsOpen] = useState(false);
+  // `next_kernel=false` 表示 sidecar 回落到 legacy BabelDOC 管线（内置内核缺失）：
+  // 真实两次桌面翻译的根因。这里给一条常驻横幅——否则用户只会觉得「修复没生效」。
+  const [legacyPipeline, setLegacyPipeline] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    let timer = 0;
+    let attempts = 0;
+    // sidecar 启动比首帧慢：单次探测在「服务还没起来」时只会静默失败，
+    // 横幅就永远不出现。按 ReadyGate 的节奏重试，拿到第一份 health 即止。
+    const poll = () => {
+      if (cancelled) return;
+      getHealth()
+        .then((h) => {
+          if (cancelled) return;
+          setLegacyPipeline(h?.next_kernel === false);
+        })
+        .catch(() => {
+          attempts += 1;
+          if (!cancelled && attempts < 30) {
+            timer = window.setTimeout(poll, attempts < 5 ? 300 : 1000);
+          }
+        });
+    };
+    poll();
+    return () => {
+      cancelled = true;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, []);
 
   // data-theme 挂在 <html> 上：tokens.css 的暗色变量覆盖与原生控件
   // color-scheme 都依赖它；body 背景同步，避免 overscroll 露白。
@@ -194,6 +224,15 @@ export function AppShell({ children }: { children: ReactNode }) {
             </Button>
           </Space>
         </header>
+        {legacyPipeline && (
+          <Alert
+            banner
+            type="warning"
+            showIcon
+            message={t("ui.legacy_pipeline")}
+            style={{ borderRadius: 0 }}
+          />
+        )}
         <main>
           <ReadyGate>{children}</ReadyGate>
         </main>

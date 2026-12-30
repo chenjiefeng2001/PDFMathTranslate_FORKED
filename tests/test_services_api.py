@@ -77,6 +77,16 @@ class TestHealthAndEngines:
 
         assert isinstance(body["tasks"], int)
 
+    def test_health_reports_next_kernel(self, monkeypatch):
+        """内核缺失时 health 必须说清楚，否则「修复没生效」无从定位。"""
+        import pdf2zh.babeldoc_next_adapter as adapter
+
+        client = _client(monkeypatch)
+        monkeypatch.setattr(adapter, "is_next_kernel_available", lambda: True)
+        assert client.get("/api/health").json()["next_kernel"] is True
+        monkeypatch.setattr(adapter, "is_next_kernel_available", lambda: False)
+        assert client.get("/api/health").json()["next_kernel"] is False
+
     def test_engines_registry_and_masking(self, monkeypatch):
 
         client = _client(monkeypatch)

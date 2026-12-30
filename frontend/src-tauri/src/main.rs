@@ -186,11 +186,16 @@ fn sidecar_log_path() -> std::path::PathBuf {
 /// 打开失败的现场往往只有一行关键信息（`unrecognized arguments: --port`、
 /// `[Errno 10048]`、`No module named ...`），此前弹窗只给出日志路径，
 /// 用户还得自己去 %TEMP% 里翻；把尾巴带进弹窗即可一眼定位。
+///
+/// 编码注意：历史日志里中文是 cp936 字节、ONNX Runtime 的 C++ stderr 是
+/// UTF-16LE 字节，`read_to_string` 遇到非法 UTF-8 会整体失败（弹窗空白）。
+/// 因此按字节读、lossy 解码，再去掉 NUL 与 ANSI 转义。
 fn log_tail(path: &std::path::Path, max_lines: usize) -> String {
-    let text = match std::fs::read_to_string(path) {
-        Ok(text) => text,
+    let bytes = match std::fs::read(path) {
+        Ok(bytes) => bytes,
         Err(_) => return String::new(),
     };
+    let text = normalize_log_text(&String::from_utf8_lossy(&bytes));
     let mut tail: String = text
         .lines()
         .rev()
@@ -207,6 +212,30 @@ fn log_tail(path: &std::path::Path, max_lines: usize) -> String {
         tail = tail.chars().skip(len - MAX_CHARS).collect();
     }
     tail
+}
+
+/// 规整日志文本：去 NUL（UTF-16LE 残块）+ 剥 ANSI 颜色转义。
+fn normalize_log_text(raw: &str) -> String {
+    let without_nul: String = raw.chars().filter(|c| *c != '\u{0}').collect();
+    let mut out = String::with_capacity(without_nul.len());
+    let mut chars = without_nul.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            // ESC '[' ... 终止字节 0x40..=0x7e（CSI）；其它 ESC 序列整体丢弃
+            if matches!(chars.peek(), Some('[')) {
+                chars.next();
+                for next in chars.by_ref() {
+                    if ('\u{40}'..='\u{7e}').contains(&next) {
+                        break;
+                    }
+                }
+                continue;
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
 }
 
 fn sidecar_stdio(log_path: &std::path::Path) -> (Stdio, Stdio) {
@@ -263,6 +292,8 @@ fn spawn_api_server(port: u16, log_path: &std::path::Path) -> Child {
             let (out, err) = sidecar_stdio(log_path);
             let mut cmd = Command::new(&candidate);
             cmd.args(["--port", &port.to_string()])
+                .env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8")
                 .stdout(out)
                 .stderr(err);
             #[cfg(windows)]
@@ -279,6 +310,8 @@ fn spawn_api_server(port: u16, log_path: &std::path::Path) -> Child {
     // 硬编码 11009，动态端口下看门狗永远连不上自己的后端（本地启动失败）。
     let mut cmd = Command::new(&python);
     cmd.args(["-m", "pdf2zh.pdf2zh", "--api", "--port", &port_arg])
+        .env("PYTHONUTF8", "1")
+        .env("PYTHONIOENCODING", "utf-8")
         .stdout(out)
         .stderr(err);
     // 把后备路径锚定到源码树。

@@ -326,6 +326,100 @@ class TestSpecIsSyntacticallyValid(unittest.TestCase):
         ast.parse(SPEC.read_text(encoding="utf-8"))
 
 
+class TestNextKernelIsBundled(unittest.TestCase):
+    """R-02：内置 ``pdf2zh_next`` 内核必须随 sidecar 落盘。
+
+    真实日志（桌面端两次翻译）::
+
+        pdf2zh_next kernel unavailable for engine 'google'
+        (bundled kernel missing at '...\\_internal\\pdf2zh\\kernel\\PDFMathTranslate-next.git'
+         and no installed pdf2zh_next package.); falling back to the legacy BabelDOC pipeline
+
+    缺内核 → 整条 magicpdf 管线（TOC/reflow/公式保护）都没跑，用户看到的
+    「修复没生效」其实是被降级到了 legacy BabelDOC。
+    """
+
+    def test_spec_collects_the_kernel_package(self):
+        text = SPEC.read_text(encoding="utf-8")
+        self.assertIn("_NEXT_KERNEL_PKG", text)
+        self.assertIn("*_collect_next_kernel_datas(),", text)
+        self.assertIn(
+            '_NEXT_KERNEL_DEST = "pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next"',
+            text,
+        )
+
+    def test_spec_asserts_required_kernel_modules_at_build_time(self):
+        text = SPEC.read_text(encoding="utf-8")
+        self.assertIn("pdf2zh_next kernel incomplete", text)
+        self.assertIn('_NEXT_KERNEL_PKG / "high_level.py"', text)
+
+    def test_collector_excludes_docs_tests_and_caches(self):
+        """整个目录 446 文件 / 17.4MB，运行期子树只有 38 文件 / 0.49MB。"""
+        text = SPEC.read_text(encoding="utf-8")
+        self.assertIn('if "__pycache__" in rel.parts:', text)
+        self.assertIn('if path.suffix.lower() in (".pyc", ".pyo"):', text)
+        self.assertIn("if len(entries) < 30:", text)
+
+    def test_dest_path_matches_the_loader(self):
+        """spec 的 dest 必须与 ``babeldoc_next_adapter._NEXT_KERNEL_DIR`` 同名。"""
+        from pdf2zh import babeldoc_next_adapter as adapter
+
+        spec_root = "pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next"
+        dest = spec_root.rsplit("/", 1)[0]
+        normalized = adapter._NEXT_KERNEL_DIR.replace("\\", "/")
+        self.assertTrue(
+            normalized.endswith(dest),
+            f"内核目录名与打包 dest 不一致：{normalized} !~ {dest}",
+        )
+
+    def test_kernel_package_exists_in_the_repo(self):
+        pkg = REPO / "pdf2zh" / "kernel" / "PDFMathTranslate-next.git" / "pdf2zh_next"
+        self.assertTrue((pkg / "__init__.py").is_file())
+        self.assertTrue((pkg / "high_level.py").is_file())
+        count = sum(1 for p in pkg.rglob("*.py") if "__pycache__" not in p.parts)
+        self.assertGreaterEqual(count, 30, "内核源文件数量异常，打包会不完整")
+
+
+class TestSidecarStdioIsUtf8(unittest.TestCase):
+    """R-06：冻结 sidecar 的 stdout/stderr 必须固定 UTF-8。
+
+    真实日志（``%TEMP%\\pdf2zh-sidecar.log``）79 行非 ASCII 内容**全部**是
+    GBK 字节、0 行能按 UTF-8 解码（``b'\\xc7\\xeb\\xc7\\xf3...'`` = 「请求被限流」），
+    排障时最关键的中文告警反而读不出来。
+    """
+
+    def test_sidecar_entry_reconfigures_stdio(self):
+        src = (REPO / "deploy" / "pdf2zh_sidecar.py").read_text(encoding="utf-8")
+        self.assertIn("def configure_stdio_encoding(", src)
+        self.assertIn('stream.reconfigure(encoding="utf-8", errors="replace")', src)
+        self.assertIn(
+            "configure_stdio_encoding()\n", src.split("def main() -> int:")[1]
+        )
+
+    def test_sidecar_sets_pythonutf8_for_children(self):
+        src = (REPO / "deploy" / "pdf2zh_sidecar.py").read_text(encoding="utf-8")
+        self.assertIn('os.environ.setdefault("PYTHONUTF8", "1")', src)
+        self.assertIn('os.environ.setdefault("PYTHONIOENCODING", "utf-8")', src)
+
+    def test_tauri_spawn_sets_utf8_env_for_both_launch_paths(self):
+        src = (REPO / "frontend" / "src-tauri" / "src" / "main.rs").read_text(
+            encoding="utf-8"
+        )
+        self.assertEqual(
+            src.count('.env("PYTHONUTF8", "1")'),
+            2,
+            "sidecar 与 python 回退两条拉起路径都必须设 PYTHONUTF8",
+        )
+
+    def test_log_tail_survives_non_utf8_bytes(self):
+        """旧实现 ``read_to_string`` 遇到 GBK/UTF-16LE 字节整体失败 → 弹窗空白。"""
+        src = (REPO / "frontend" / "src-tauri" / "src" / "main.rs").read_text(
+            encoding="utf-8"
+        )
+        self.assertIn("normalize_log_text", src)
+        self.assertIn("from_utf8_lossy", src)
+
+
 class TestWorkerFailureMessagesCarryTheOutput(unittest.TestCase):
     """``(no stderr)`` 让打包漏文件这类故障完全无法定位。"""
 

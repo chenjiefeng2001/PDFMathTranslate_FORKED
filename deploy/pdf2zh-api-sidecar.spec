@@ -77,6 +77,63 @@ if not _V2_WORKER.is_file():
 # "DLL load failed while importing _hs_ext"。按原始相对布局补收。
 _SITE = Path(sysconfig.get_paths()["purelib"])
 
+# ── 内置 pdf2zh_next 内核（pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next） ──
+#
+# 缺了它，`pdf2zh.babeldoc_next_adapter._ensure_next_kernel` 抛
+# `PDF2zhNextKernelMissing`，runtime_service 回落到 legacy BabelDOC 管线 ——
+# 真实日志（桌面端两次翻译）：
+#
+#   pdf2zh_next kernel unavailable for engine 'google'
+#   (bundled kernel missing at '...\_internal\pdf2zh\kernel\PDFMathTranslate-next.git'
+#    and no installed pdf2zh_next package.); falling back to the legacy BabelDOC pipeline
+#
+# 后果不是"慢一点"，而是 magicpdf 的 TOC/reflow/公式保护修复**整条链路都没跑**。
+# 内核是**按路径 import**的（sys.path.insert 后 import pdf2zh_next），所以必须以
+# 真实 .py 源文件落盘，不能只冻结进 PYZ。
+_NEXT_KERNEL_ROOT = _ROOT / "pdf2zh" / "kernel" / "PDFMathTranslate-next.git"
+_NEXT_KERNEL_PKG = _NEXT_KERNEL_ROOT / "pdf2zh_next"
+_NEXT_KERNEL_DEST = "pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next"
+for _required in (
+    _NEXT_KERNEL_PKG / "__init__.py",
+    _NEXT_KERNEL_PKG / "high_level.py",
+    _NEXT_KERNEL_PKG / "translator" / "__init__.py",
+    _NEXT_KERNEL_PKG / "utils" / "__init__.py",
+):
+    if not _required.is_file():
+        raise SystemExit(f"pdf2zh_next kernel incomplete (missing {_required})")
+for _required_dir in (_NEXT_KERNEL_PKG / "assets", _NEXT_KERNEL_PKG / "config"):
+    if not _required_dir.is_dir():
+        raise SystemExit(f"pdf2zh_next kernel incomplete (missing {_required_dir})")
+
+
+def _collect_next_kernel_datas():
+    """收集 ``pdf2zh_next`` 运行期子树（排除 docs/tests/缓存）。
+
+    整个 ``PDFMathTranslate-next.git`` 目录 446 文件 / 17.4MB，里面主要是
+    240 个 ``.md``、``docs/``/``test/``/``tests/``/``.github/``/``.ruff_cache/``/
+    ``.doctemp/``（构建噪声）；运行期子树 ``pdf2zh_next/`` 只有 38 文件 /
+    0.49MB（其中 35 个 ``.py`` + 字体/图标资产）。只收后者。
+    """
+    entries = []
+    for path in sorted(_NEXT_KERNEL_PKG.rglob("*")):
+        if not path.is_file():
+            continue
+        rel = path.relative_to(_NEXT_KERNEL_PKG)
+        if "__pycache__" in rel.parts:
+            continue
+        if path.suffix.lower() in (".pyc", ".pyo"):
+            continue
+        dest = _NEXT_KERNEL_DEST
+        if len(rel.parts) > 1:
+            dest = _NEXT_KERNEL_DEST + "/" + "/".join(rel.parts[:-1])
+        entries.append((str(path), dest))
+    if len(entries) < 30:
+        raise SystemExit(
+            f"pdf2zh_next kernel collection looks incomplete: {len(entries)} files"
+        )
+    return entries
+
+
 a = Analysis(
     ['pdf2zh_sidecar.py'],
     pathex=['..'],
@@ -88,6 +145,7 @@ a = Analysis(
         (str(_MINERU_WORKER), 'pdf2zh/kernel'),
         (str(_MARKER_WORKER), 'pdf2zh/kernel'),
         (str(_V2_WORKER), 'pdf2zh/kernel'),
+        *_collect_next_kernel_datas(),
         *copy_metadata('babeldoc'),
         # tiktoken 经 importlib.metadata entry_points 加载编码插件
         # （tiktoken_ext.openai_public），缺 dist-info 会报

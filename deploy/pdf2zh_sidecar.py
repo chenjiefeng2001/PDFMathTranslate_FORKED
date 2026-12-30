@@ -50,8 +50,33 @@ def bootstrap_network() -> None:
         print(f"[sidecar] WARNING: proxy bootstrap failed ({exc}); using direct")
 
 
+def configure_stdio_encoding() -> None:
+    """把冻结进程的 stdout/stderr 固定为 UTF-8（必须在任何 handler 安装之前）。
+
+    为什么必须有这一步
+    ------------------
+    桌面壳把 sidecar 的 stdout/stderr 重定向进 ``%TEMP%\\pdf2zh-sidecar.log``。
+    重定向后 Python 不再按控制台代码页，而是按 ``locale.getpreferredencoding()``
+    （中文 Windows = cp936）编码 —— 实测真实日志 79 行非 ASCII 内容**全部**是
+    GBK 字节、0 行能按 UTF-8 解码（``b'\\xc7\\xeb\\xc7\\xf3...'`` = 「请求被限流」），
+    用 UTF-8 查看器打开全是方框/问号，排障时最关键的中文告警反而读不出来。
+
+    同时设 ``PYTHONUTF8``/``PYTHONIOENCODING``，让本进程拉起的子 worker
+    （MinerU/版面分析）也用 UTF-8，避免日志里再混进第二种编码。
+    """
+    os.environ.setdefault("PYTHONUTF8", "1")
+    os.environ.setdefault("PYTHONIOENCODING", "utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):  # 非常规流（管道包装器）
+            pass
+
+
 def main() -> int:
     t0 = time.perf_counter()
+
+    configure_stdio_encoding()
 
     # frozen (PyInstaller) 环境必须最先调用：legacy 并行翻译使用
     # ProcessPoolExecutor，Windows spawn 会以特殊 argv 重新拉起本 exe；
