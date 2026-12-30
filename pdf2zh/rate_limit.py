@@ -44,12 +44,16 @@ import tempfile
 import time
 from contextlib import contextmanager
 
+from pdf2zh import atomic_state
+
 logger = logging.getLogger(__name__)
 
 #: 速率系数下限：最多把速率压到 5%（间隔 ×20），再低不如直接失败。
 _MIN_FACTOR = 0.05
 #: 每次成功预约后的恢复步长（乘性）。
 _RECOVER_STEP = 1.01
+#: 抢锁死线（秒）：批量并发时锁持有者可能正被文件系统/杀软拖慢。
+_LOCK_DEADLINE = 15.0
 
 
 _DIR_CACHE: dict[str, str] = {}
@@ -83,24 +87,36 @@ def _safe_key(engine: str) -> str:
     return key or "default"
 
 
-def _lock(handle) -> None:
+def _lock(handle) -> bool:
+    """尽力抢锁；超时/权限错误返回 False，调用方降级为无锁。
+
+    Windows 上 ``msvcrt.locking`` 在别人持锁时抛 ``OSError``；批量 12 文件 × K=2
+    的真实故障里，5 s 死线在「锁持有者正在做 makedirs/杀软扫描」时不够，异常
+    一路冒泡到 translator，整段译文被判失败（``rate_limit.py:94 PermissionError``）。
+    限流器少一次精确预约的代价，远小于丢掉一段译文。
+    """
     if os.name == "nt":
         import msvcrt
 
         handle.seek(0)
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + _LOCK_DEADLINE
         while True:
             try:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                return
+                return True
             except OSError:
                 if time.monotonic() > deadline:
-                    raise
-                time.sleep(0.005)
-    else:
-        import fcntl
+                    logger.debug("rate-limit lock timeout; continuing unlocked")
+                    return False
+                time.sleep(0.01)
+    import fcntl
 
+    try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        return True
+    except OSError:  # pragma: no cover -- 非 Windows 罕见
+        logger.debug("rate-limit flock failed; continuing unlocked")
+        return False
 
 
 def _unlock(handle) -> None:
@@ -144,8 +160,9 @@ def _read_state(path: str) -> tuple[float, float]:
 
 
 def _write_state(path: str, last: float, factor: float) -> None:
-    with open(path, "w", encoding="ascii") as fh:
-        json.dump({"last": last, "factor": round(factor, 4)}, fh)
+    """原子写状态（临时文件 + 重试替换）；失败只放弃本次写入，绝不抛。"""
+    payload = json.dumps({"last": last, "factor": round(factor, 4)})
+    atomic_state.write_text_atomic(path, payload, prefix=".rate-")
 
 
 @contextmanager
@@ -160,12 +177,13 @@ def _locked_state(engine: str):
             # msvcrt.locking 锁的是已存在的字节区间
             lock.write(b"0")
             lock.flush()
-        _lock(lock)
+        acquired = _lock(lock)
         try:
             last, factor = _read_state(state_path)
             yield state_path, last, factor
         finally:
-            _unlock(lock)
+            if acquired:
+                _unlock(lock)
 
 
 def reserve(engine: str, interval: float) -> float:

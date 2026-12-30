@@ -13,7 +13,8 @@ Google 匿名端点的失败是按“端点”发生的（同一出口 IP 下 ``
 - 只保存 ``{"failures", "until"}`` 两个字段，失败时写、成功时删除；
 - 读路径按 ``(mtime_ns, size)`` 缓存，文件未变时不碰锁；跨进程更新后下一次
   ``is_available`` 自动看到新状态；
-- 写路径用独立锁文件 + 临时文件 ``os.replace`` 原子替换，避免读到半个 JSON；
+- 写路径用独立锁文件 + 临时文件 ``os.replace`` 原子替换（带重试，失败只放弃本次
+  写入，绝不抛给调用方），避免读到半个 JSON；
 - 目录可用 ``PDF2ZH_ENDPOINT_HEALTH_DIR`` 覆盖（测试隔离用），默认放在系统
   临时目录的 ``pdf2zh_endpoint_health`` 下。
 """
@@ -28,6 +29,8 @@ import tempfile
 import time
 from contextlib import contextmanager
 from typing import Dict, Tuple
+
+from pdf2zh import atomic_state
 
 logger = logging.getLogger(__name__)
 
@@ -134,19 +137,15 @@ def _read_state(path: str) -> Tuple[int, float]:
     return failures, until
 
 
-def _write_state(path: str, failures: int, until: float) -> None:
-    directory = os.path.dirname(path)
-    fd, tmp = tempfile.mkstemp(prefix=".ep-", suffix=".tmp", dir=directory)
-    try:
-        with os.fdopen(fd, "w", encoding="ascii") as fh:
-            json.dump({"failures": failures, "until": until}, fh)
-        os.replace(tmp, path)
-    finally:
-        try:
-            if os.path.exists(tmp):
-                os.remove(tmp)
-        except OSError:
-            pass
+def _write_state(path: str, failures: int, until: float) -> bool:
+    """原子写状态；Windows 竞态下重试后放弃，**绝不抛异常**。
+
+    ``os.replace`` 在目标文件被并发读者持有时返回 ``WinError 5``。这个写入是
+    「尽力而为」的冷却记录：失败只意味着端点少冷却一轮，而抛出去会让整段译文
+    被判失败（真实故障见 ``atomic_state`` 模块 docstring）。返回 False 表示已放弃。
+    """
+    payload = json.dumps({"failures": failures, "until": until})
+    return atomic_state.write_text_atomic(path, payload, prefix=".ep-")
 
 
 def is_available(key: str) -> bool:
