@@ -134,6 +134,32 @@ def _toc_split_index(text: str) -> Optional[int]:
 #: 比 ``toc.py._TOC_HEAD_RE`` 多允许 ``*`` 前缀（如 ``*13.60 Quadratic estimation``）。
 _MERGED_ENTRY_HEAD = re.compile(r"^\s*[*×#†‡§]?\s*\d+(?:\.\d+)*[\.、:]?\s+\S")
 
+#: 无编号但确实是目录条目标题（真书里 ``Correction to:``/``Index`` 很常见）。
+_MERGED_ENTRY_NAMED_HEAD = re.compile(
+    r"^\s*(?:Correction(?:\s+to)?|Index|Appendix|Preface|Foreword|Contents"
+    r"|Bibliography|References|Part(?:\s+[IVXL0-9]+)?)\b",
+    re.IGNORECASE,
+)
+
+#: 白名单头的非锚定形态（``_MERGED_ENTRY_HEAD_ANY`` 的 fallback 分支用）。
+_MERGED_ENTRY_NAMED_ANY = (
+    r"(?<![A-Za-z])(?:Correction(?:\s+to)?|Index|Appendix|Preface|Foreword"
+    r"|Contents|Bibliography|References|Part(?:\s+[IVXL0-9]+)?)\b"
+)
+
+#: 非锚定版本：用于「上一条目尾部作者名 + 下一条目标题」的分段里定位下一条目头。
+_MERGED_ENTRY_HEAD_ANY = re.compile(
+    rf"[*×#†‡§]?\d+(?:\.\d+)*[\.、:]?\s+\S|{_MERGED_ENTRY_NAMED_ANY}",
+    re.IGNORECASE,
+)
+
+#: 作者尾部的形态上界（防把标题里的年份/编号误当条目头）。
+_TAIL_MAX_WORDS = 12
+_TAIL_MAX_CHARS = 80
+
+#: 折行标题续行的字符上界（真书里续行很少超过 80 字符）。
+_CONT_TITLE_MAX_CHARS = 90
+
 #: 非行尾锚定的\"点线 + 页码\"多匹配正则（延迟构建，字符集与 toc.py 同步）。
 _MERGED_ENTRY_RE: Optional[re.Pattern] = None
 
@@ -146,9 +172,80 @@ def _merged_entry_re() -> re.Pattern:
 
         _MERGED_ENTRY_RE = re.compile(
             rf"(?P<lead>(?:[{TOC_LEADER_CHARS}])[\s{TOC_LEADER_CHARS}]*)?"
-            rf"(?P<page>\d{{1,4}}(?:\s*[-–—]\s*\d{{1,4}})?|[ivxlcdmIVXLCDM]{{1,4}})"
+            rf"(?P<page>\d{{1,4}}(?:\s*[-–—]\s*\d{{1,4}})?|[A-Za-z]\d{{1,3}}"
+            rf"|[ivxlcdmIVXLCDM]{{1,4}})"
         )
     return _MERGED_ENTRY_RE
+
+
+def _looks_like_author_tail(prefix: str) -> bool:
+    """判断 ``prefix`` 是否像「上一行条目的作者名尾部」。
+
+    真书目录（compact entries）里，BabelDOC 会把「点线+页码」之后**下一视觉行**
+    的作者名粘进同一条 ``PdfLine``::
+
+        '10  Naturalism ... . .. . .  195  Shinji Kajitani'
+        '16  ...  285  Kimio Ito'
+
+    于是行尾不是页码，行尾锚定的 ``TOC_LEADER_RE`` 永远不匹配。切分时需要在
+    「尾部 + 下一条目」混排里定位下一条目头，这里给出尾部形态的上界。
+    """
+    if not prefix or not prefix.strip():
+        return False
+    from pdf2zh.toc import TOC_LEADER_CHARS  # noqa: PLC0415
+
+    body = prefix.strip()
+    if len(body) > _TAIL_MAX_CHARS:
+        return False
+    if len(body.split()) > _TAIL_MAX_WORDS:
+        return False
+    if any(c.isdigit() for c in body):
+        return False
+    if any(c in TOC_LEADER_CHARS for c in body):
+        return False
+    return True
+
+
+def _match_entry_head(raw: str):
+    """在 ``raw``（上一条目页码之后到本条目页码之前）里定位条目头。
+
+    Returns:
+        ``re.Match`` 或 ``None``。优先级：锚定编号头 → 锚定白名单头 →
+        （仅当前缀像作者尾部时）非锚定编号头/白名单头。
+    """
+    if not raw or not raw.strip():
+        return None
+    m = _MERGED_ENTRY_HEAD.match(raw) or _MERGED_ENTRY_NAMED_HEAD.match(raw)
+    if m is not None:
+        return m
+    m = _MERGED_ENTRY_HEAD_ANY.search(raw)
+    if m is not None and _looks_like_author_tail(raw[: m.start()]):
+        return m
+    return None
+
+
+def _looks_like_title_continuation(raw: str) -> bool:
+    """判断 ``raw`` 是否是「上一条目折行标题的续行」。
+
+    真书目录（978 书第 6 页）：
+
+        '11  Fathers' Involvement in Childcare: A Historical View on'
+        'Nature and Nurture in Edo and Meiji Japan . .. ..  209  Atsuko Fujino'
+
+    第 2 行是 Title 的折行续段，本身没有章节编号/白名单头，旧实现因此拒绝
+    拆分 → 点线+页码被当正文翻译、作者名被粘连。续行本身必须是「无数字、
+    无点线、以字母开头」的纯文本，避免把正文行当续行。
+    """
+    body = (raw or "").strip()
+    if len(body) < 2 or len(body) > _CONT_TITLE_MAX_CHARS:
+        return False
+    if any(c.isdigit() for c in body):
+        return False
+    from pdf2zh.toc import TOC_LEADER_CHARS  # noqa: PLC0415
+
+    if any(c in TOC_LEADER_CHARS for c in body):
+        return False
+    return body[0].isalpha()
 
 
 def _build_offset_track(chars: List[object]) -> list:
@@ -201,15 +298,24 @@ def _offset_to_char(offsets: List[int], pos: int) -> int:
 
 
 def _split_merged_toc_line(text: str, offset_track: list, page_width) -> List[tuple]:
-    """一行含多个目录条目时逐条拆分。
+    """拆分一行内的目录条目（**单条目 + 尾部作者名也算**）。
 
-    对一行文本找所有\"点线 + 页码\"匹配（非行尾锚定），逐条验证：
-      1. 标题头以章节编号开头（``_MERGED_ENTRY_HEAD``）且长度 >= 2；
+    对一行文本找所有「点线 + 页码」匹配（非行尾锚定），逐条验证：
+      1. 标题头匹配编号头 ``_MERGED_ENTRY_HEAD`` 或白名单头
+         ``_MERGED_ENTRY_NAMED_HEAD``（``Correction to:``/``Index`` 等）；
+         或本行是上一条目折行标题的**续行**（无条目头，但页码后跟作者尾）；
       2. 页码数字在几何 track 中有对应（缺几何保守跳过）；
       3. 置信度评分 >= ``TOC_PROTECT_THRESHOLD``。
 
-    返回 ``[(title, leader, page, title_start, lead_start, lead_end), ...]``，
-    仅当有效条目 >= 2 时返回列表；否则返回空列表（调用方回退单条目逻辑）。
+    与旧版的差异
+    ------------
+    旧实现要求「一行 >= 2 条」才返回，于是紧凑目录里最常见的
+    ``'10  Naturalism ...  195  Shinji Kajitani'``（1 条 + 作者尾）永远返回空，
+    整行被 BabelDOC 当正文翻译 → 点线丢失、页码粘连、条目顺序改变。
+
+    返回 ``[(title, leader, page, title_start, lead_start, lead_end,
+    tail_start|None, tail_end|None), ...]``；无有效条目时返回空列表。
+    尾部（作者名/续行）单独给出区间，绝不并进标题。
     """
     from pdf2zh.toc import (  # noqa: PLC0415
         TOC_LEADER_CHARS,
@@ -226,17 +332,34 @@ def _split_merged_toc_line(text: str, offset_track: list, page_width) -> List[tu
         if not page:
             continue
         matches.append((m.start("lead"), m.end("page"), lead, page))
-    if len(matches) < 2:
+    if not matches:
         return []
 
     entries: List[tuple] = []
     prev_end = 0
-    for lead_start, lead_end, lead, page in matches:
-        title = text[prev_end:lead_start].strip()
-        if len(title) < 2 or not _MERGED_ENTRY_HEAD.match(title):
+    for idx, (lead_start, lead_end, lead, page) in enumerate(matches):
+        raw = text[prev_end:lead_start]
+        next_raw_start = matches[idx + 1][0] if idx + 1 < len(matches) else len(text)
+        head = _match_entry_head(raw)
+        bare_title = False
+        if head is None:
+            # 折行标题续行：本行是上一条目 Title 的第二视觉行，行内仍是
+            # 「续行文本 + 点线+页码 + 作者名」，没有可识别的条目头。
+            if (
+                prev_end == 0
+                and _looks_like_title_continuation(raw)
+                and _looks_like_author_tail(text[lead_end:next_raw_start])
+            ):
+                bare_title = True
+            else:
+                prev_end = lead_end
+                continue
+        title = raw[head.start() :].strip() if head is not None else raw.strip()
+        title_start = prev_end + (head.start() if head is not None else 0)
+        if len(title) < 2:
             prev_end = lead_end
             continue
-        # 页码数字几何（右缘验证与置信度评分用）
+        # 页码数字几何（右缘验证与置信度评分用；C1 这类只取数字部分）
         page_geo = None
         for pos, ch, x0, x1 in offset_track:
             if lead_start <= pos < lead_end and ch.isdigit() and x0 is not None:
@@ -248,18 +371,42 @@ def _split_merged_toc_line(text: str, offset_track: list, page_width) -> List[tu
         if score < TOC_PROTECT_THRESHOLD:
             prev_end = lead_end
             continue
-        entries.append((title, lead, page, prev_end, lead_start, lead_end))
+        entries.append(
+            (title, lead, page, title_start, lead_start, lead_end, bare_title)
+        )
         prev_end = lead_end
-    return entries if len(entries) >= 2 else []
+    if not entries:
+        return []
+
+    # 第二遍：为每条计算尾部（作者名/续行）区间 —— 它在页码右侧，属于下一视觉行。
+    out: List[tuple] = []
+    for idx, (title, lead, page, title_start, lead_start, lead_end, _bare) in enumerate(
+        entries
+    ):
+        next_start = entries[idx + 1][3] if idx + 1 < len(entries) else len(text)
+        has_tail = text[lead_end:next_start].strip()
+        out.append(
+            (
+                title,
+                lead,
+                page,
+                title_start,
+                lead_start,
+                lead_end,
+                lead_end if has_tail else None,
+                next_start if has_tail else None,
+            )
+        )
+    return out
 
 
 def _try_protect_merged_line(self, page, comp, line_no: int):
-    """多条目合并行逐条保护：把一行含 ≥2 个目录条目的 PdfLine 拆成多条。
+    """把「点线+页码（+ 作者尾部）」的 PdfLine 拆成「标题 / 点线+页码 / 尾部」。
 
     Returns:
-        每个目录条目一组 ``[标题 PdfLine composition, 点线+页码 PdfFormula
-        composition]`` 的列表；非合并行或不可拆分时返回 None（调用方回退
-        单条目 ``_try_protect_line``）。
+        每个目录条目一组 composition 的列表（``[标题 PdfLine, 点线+页码
+        PdfFormula]``，有作者尾部时再加一条尾部 PdfLine）；非目录行或不可拆分
+        时返回 None（调用方回退单条目 ``_try_protect_line``）。
     """
     line = comp.pdf_line
     if line is None or not line.pdf_character:
@@ -285,7 +432,11 @@ def _try_protect_merged_line(self, page, comp, line_no: int):
     if not offset_track:
         return None
     entries = _split_merged_toc_line(text, offset_track, page_width)
-    if len(entries) < 2:
+    if not entries:
+        return None
+    if len(entries) == 1 and entries[0][6] is None:
+        # 单条目且页码后没有作者尾部 = 普通目录行，交给 ``_try_protect_line``
+        # （它的几何校验更严：页码数字必须与尾部数字串一致）。
         return None
 
     from babeldoc.format.pdf.document_il import (  # noqa: PLC0415
@@ -301,7 +452,17 @@ def _try_protect_merged_line(self, page, comp, line_no: int):
 
     offsets = _char_offsets(chars)
     blocks = []
-    for title, lead, page, title_start, lead_start, lead_end in entries:
+    for entry in entries:
+        (
+            title,
+            lead,
+            page,
+            title_start,
+            lead_start,
+            lead_end,
+            tail_start,
+            tail_end,
+        ) = entry
         ci_title = _offset_to_char(offsets, title_start)
         ci_lead = _offset_to_char(offsets, lead_start)
         ci_end = _offset_to_char(offsets, lead_end - 1) + 1
@@ -324,20 +485,33 @@ def _try_protect_merged_line(self, page, comp, line_no: int):
             except Exception:  # noqa: BLE001 -- 只读对象等极端情况，跳过标记
                 pass
         update_formula_data(formula)
-        blocks.append(
-            [
-                PdfParagraphComposition(pdf_line=title_line),
-                PdfParagraphComposition(pdf_formula=formula),
-            ]
-        )
+        comps = [
+            PdfParagraphComposition(pdf_line=title_line),
+            PdfParagraphComposition(pdf_formula=formula),
+        ]
+        tail_text = ""
+        if tail_start is not None and tail_end is not None:
+            ci_tail = _offset_to_char(offsets, tail_start)
+            ci_tail_end = _offset_to_char(offsets, min(tail_end, len(text)) - 1) + 1
+            tail_chars = chars[min(ci_tail, len(chars)) : ci_tail_end]
+            if tail_chars:
+                tail_line = PdfLine(pdf_character=tail_chars)
+                try:
+                    self.update_line_data(tail_line)
+                except Exception:  # noqa: BLE001 -- box 刷新失败不影响主流程
+                    pass
+                comps.append(PdfParagraphComposition(pdf_line=tail_line))
+                tail_text = "".join((c.char_unicode or "") for c in tail_chars)
+        blocks.append(comps)
         line_no += 1
         logger.info(
-            "BabelDOC TOC protect (merged): entry %d/%d %r -> title=%r formula=%r",
+            "BabelDOC TOC protect (merged): entry %d/%d %r -> title=%r formula=%r tail=%r",
             len(blocks),
             len(entries),
             title,
             "".join((c.char_unicode or "") for c in chars[ci_title:ci_lead]),
             "".join((c.char_unicode or "") for c in chars[ci_lead:ci_end]),
+            tail_text,
         )
     if not blocks:
         return None
@@ -475,9 +649,10 @@ def _protect_toc_lines_in_page(self, page) -> None:
             kept.append(comp)
         if kept:
             blocks.append(kept)
-        if not any(
-            len(block) == 2 and block[1].pdf_formula is not None for block in blocks
-        ):
+        formula_hit = any(
+            any(comp.pdf_formula is not None for comp in block) for block in blocks
+        )
+        if not formula_hit:
             # 没有目录行命中：原样保留原段落（零改动）。
             new_paragraphs.append(paragraph)
             continue

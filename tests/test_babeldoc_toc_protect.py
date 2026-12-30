@@ -114,12 +114,106 @@ class TestMergedTocLine:
         assert titles[3].startswith("*13.65 Information matrix")
         assert [e[2] for e in entries] == ["388", "389", "389", "390"]
 
-    def test_single_entry_line_not_merged(self):
-        chars = _mk_chars("1 G. Müller .......... 27")
-        track = btp._build_offset_track(chars)
-        assert (
-            btp._split_merged_toc_line("1 G. Müller .......... 27", track, 600.0) == []
+    def test_single_entry_with_author_tail_is_split(self):
+        """紧凑目录：``... 195  Shinji Kajitani`` 必须拆出「标题/点线页码/作者尾」。
+
+        真实故障（978 书目录页）：BabelDOC 把点线+页码与下一视觉行的作者名拼成
+        同一条 ``PdfLine``，行尾不是页码 → 行尾锚定的 ``TOC_LEADER_RE`` 不匹配，
+        旧实现又要求 ≥2 条才拆分 → 整行当正文翻译，点线丢失、页码粘连
+        （``历史观.209``、``第237章``），条目顺序也被打乱。
+        """
+        text = (
+            "10  Naturalism in Japan: Modernization of Nature as Normative "
+            "Concept . .. . .. . . .. . .  195  Shinji Kajitani"
         )
+        chars = _mk_chars(text)
+        track = btp._build_offset_track(chars)
+        entries = btp._split_merged_toc_line(text, track, 1200.0)
+        assert len(entries) == 1
+        title, _lead, page, _ts, _ls, lead_end, tail_start, tail_end = entries[0]
+        assert title.startswith("10  Naturalism")
+        assert page == "195"
+        assert tail_start == lead_end
+        assert text[tail_start:tail_end].strip() == "Shinji Kajitani"
+
+    def test_named_head_and_front_matter_page_token(self):
+        """无编号头 ``Correction to:`` + 前页页码 ``C1`` —— 两者都必须支持。"""
+        text = (
+            "Correction to: Fathers' Involvement in Childcare: A Historical "
+            "View on Nature . . . . . .. . .  C1  Atsuko  Fujino"
+        )
+        chars = _mk_chars(text)
+        track = btp._build_offset_track(chars)
+        entries = btp._split_merged_toc_line(text, track, 1200.0)
+        assert len(entries) == 1
+        title, _lead, page, _ts, _ls, lead_end, tail_start, _te = entries[0]
+        assert title.startswith("Correction to")
+        assert page == "C1"
+        assert text[tail_start:].split()[:2] == ["Atsuko", "Fujino"]
+
+    def test_wrapped_title_continuation_with_author_tail_is_split(self):
+        """折行标题的**续行**（无条目头）+ 点线页码 + 作者名，也必须保护。
+
+        真实 IL（978 书目录第 6 页，entry 11）::
+
+            [0] LINE '11  Fathers' Involvement in Childcare: A Historical View on'
+            [1] LINE 'Nature and Nurture in Edo and Meiji Japan . .. . .. 209  Atsuko Fujino'
+
+        第二行是 Title 的折行续段，既没有章节编号也没有白名单头，旧实现直接
+        放弃 → 点线+页码被当正文翻译、作者名被译成中文。
+        """
+        text = (
+            "Nature and Nurture in Edo and Meiji Japan . .. .. .. .. .. .. .. .. "
+            ". ... . ... . ..  209  Atsuko Fujino"
+        )
+        chars = _mk_chars(text)
+        track = btp._build_offset_track(chars)
+        entries = btp._split_merged_toc_line(text, track, 1200.0)
+        assert len(entries) == 1
+        title, _lead, page, title_start, _ls, lead_end, tail_start, _te = entries[0]
+        assert title == "Nature and Nurture in Edo and Meiji Japan"
+        assert title_start == 0
+        assert page == "209"
+        assert tail_start == lead_end
+        assert text[tail_start:].strip() == "Atsuko Fujino"
+
+    def test_author_tail_then_named_head_is_not_swallowed(self):
+        """作者尾后面接无编号条目（``Index``）时也必须切开，不能并进上一条。"""
+        text = "10  First entry title . . . . . . . . .  195  Shinji Kajitani Index . . . . . . . . 295"
+        chars = _mk_chars(text)
+        track = btp._build_offset_track(chars)
+        entries = btp._split_merged_toc_line(text, track, 1600.0)
+        assert len(entries) == 2
+        assert entries[1][0] == "Index"
+        assert "Kajitani" not in entries[1][0]
+        assert entries[0][6] is not None
+        assert text[entries[0][6] : entries[0][7]].strip() == "Shinji Kajitani"
+
+    def test_second_entry_after_author_tail_is_not_swallowed(self):
+        """一行两条时，第一条的作者尾绝不能拼进第二条标题。"""
+        text = (
+            "10  First entry title . . . . . . . . .  195  Shinji Kajitani "
+            "11  Second entry title . . . . . . . . .  209  Atsuko Fujino"
+        )
+        chars = _mk_chars(text)
+        track = btp._build_offset_track(chars)
+        entries = btp._split_merged_toc_line(text, track, 1400.0)
+        assert len(entries) == 2
+        assert entries[0][0].startswith("10  First")
+        assert entries[1][0].startswith("11  Second")
+        assert "Kajitani" not in entries[1][0]
+        assert text[entries[0][6] : entries[0][7]].strip() == "Shinji Kajitani"
+
+    def test_single_entry_without_tail_defers_to_single_line_path(self):
+        """无作者尾的单条目目录行仍交给几何校验更严的单条目路径。"""
+        text = "1 G. Müller .......... 27"
+        chars = _mk_chars(text)
+        track = btp._build_offset_track(chars)
+        assert len(btp._split_merged_toc_line(text, track, 600.0)) == 1
+        comp = _mk_comp(text)
+        page = _mk_page(comp)
+        finder = SimpleNamespace(update_line_data=lambda *a, **k: None)
+        assert btp._try_protect_merged_line(finder, page, comp, 0) is None
 
     def test_prose_line_not_merged(self):
         chars = _mk_chars("This is a normal sentence with 12 words and 3 numbers.")

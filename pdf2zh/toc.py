@@ -30,14 +30,17 @@ import re
 
 # 目录行点线字符集：'.' 常规点线、'·' 中点、'…'/'‥' 省略号式点线
 TOC_LEADER_CHARS = ".·…‥"
-# 页码 token：1-4 位数字、区间（12–13）、罗马数字（xii/IV）
-_TOC_PAGE_TOK = r"\d{1,4}(?:\s*[-–—]\s*\d{1,4})?|[ivxlcdmIVXLCDM]{1,4}"
-# 目录行模式：标题 + 点线引导（2+ 个点线字符）+ 页码（数字/区间/罗马）
+# 页码 token：1-4 位数字、区间（12–13）、前页标记（C1/A2 —— 前言/附录常用
+# 「字母+数字」编号）、罗马数字（xii/IV）
+_TOC_PAGE_TOK = r"\d{1,4}(?:\s*[-–—]\s*\d{1,4})?|[A-Za-z]\d{1,3}|[ivxlcdmIVXLCDM]{1,4}"
+# 目录行模式：标题 + 点线引导（2+ 个点线字符）+ 页码（数字/区间/罗马/字母+数字）
 TOC_LEADER_RE = re.compile(
     rf"(?P<lead>(?:[{TOC_LEADER_CHARS}])[\s{TOC_LEADER_CHARS}]*)(?P<page>{_TOC_PAGE_TOK})\s*\)?$"
 )
 # 无点线空列页码：标题 + 空白 + 右对齐页码（空列页码目录行）
-_TOC_SPACE_PAGE_RE = re.compile(r"^(?P<title>\S.*?)[ \t]{1,}(?P<page>\d{1,4})\s*$")
+_TOC_SPACE_PAGE_RE = re.compile(
+    r"^(?P<title>\S.*?)[ \t]{1,}(?P<page>\d{1,4}|[A-Za-z]\d{1,3})\s*$"
+)
 # 标题以章节编号开头（空列页码目录行的硬性前提，避免误拆正文尾数字）
 _TOC_SPACE_HEAD = re.compile(r"^\s*\d+(?:\.\d+)*\s+\S")
 # 目录行结构开头（章/节/附录/§/裸编号/中文"第X"）
@@ -94,7 +97,9 @@ def _score_toc(title, lead, page, page_start_x, page_right_x, page_width) -> flo
         page_col = 0.4  # 几何未知 → 中性值
     start_fmt = 1.0 if _TOC_HEAD_RE.match(title) else 0.05
     page_digits_ok = bool(
-        re.fullmatch(r"\d{1,4}|[ivxlcdmIVXLCDM]{1,4}", (page or "").strip())
+        re.fullmatch(
+            r"\d{1,4}|[A-Za-z]\d{1,3}|[ivxlcdmIVXLCDM]{1,4}", (page or "").strip()
+        )
     )
     digits_shape = 1.0 if page_digits_ok else 0.5
     title_len = min(1.0, len(title) / 8.0)
@@ -200,7 +205,9 @@ def detect_toc_line(text, brk, track, page_right, page_width=None):
     page = sm.group("page")
     x_min = 0.8 * page_width if page_width else 0.0
     digits = _right_column_digits(track, x_min)
-    if len(digits) != len(page):
+    # 页码可能带前页字母（C1/A2）：几何 track 里只有数字，按数字部分比对长度。
+    expected = page if page.isdigit() else _tail_number(page)
+    if not expected or len(digits) != len(expected):
         return None
     page_start_x = digits[0][1]
     page_right_x = page_right if page_right is not None else digits[-1][2]
