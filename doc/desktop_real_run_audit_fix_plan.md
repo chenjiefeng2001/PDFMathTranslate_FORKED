@@ -619,8 +619,9 @@ spec 显式 `hiddenimports` 内核依赖 + 构建期断言；`/api/health` 深�
 - 安装包 `PDFMathTranslate_1.9.16_x64-setup.exe` **191,538,147 字节**，
   SHA256 `08EAB3BFED7F0D14F8DF62DDDA87AFADD62268D72DD3E8321DB49B8935AE8F82`
   （比第一轮 +305,374 字节：新增 `tomlkit`/`deepl`/`tencentcloud`/`xinference_client`
-  四个 hiddenimport）。这份是**最终重建**：内核证据日志 `via bundled pdf2zh_next
-  kernel` 被移到「管线决策之后」打印（回落场景不再谎报），其余与上一份逐字节等价。
+  四个 hiddenimport）。这份是**最终重建**：内核证据日志 `engine 'google' via bundled
+  pdf2zh_next kernel` 移到「管线决策之后」打印（回落场景不再谎报 via kernel），
+  其余行为与上一份一致；重建后重跑探针 1/探针 2 全部 PASS。
 - 静默安装（`/S`，exit 0）后 `_internal/pdf2zh/kernel/.../pdf2zh_next` 仍是 38 文件；
   `_internal/tomlkit` 目录**不存在属正常**（纯 Python 模块进 PYZ，不进 `_internal/`），
   真正的判据只能是「跑一次 import」。
