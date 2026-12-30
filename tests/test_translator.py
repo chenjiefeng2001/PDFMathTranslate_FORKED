@@ -541,13 +541,60 @@ class TestOllamaTranslator(unittest.TestCase):
         self.assertEqual(m_get.call_count, 2)
 
     def test_google_all_endpoints_unreachable_raises_transport_error(self):
-        """全部端点都连不上时应抛传输错误，而不是伪装成 429/返回原文。"""
+        """全部端点都连不上时：重试 3 轮后抛传输错误，而不是伪装成 429/返回原文。
+
+        传输层偶发（代理重置、TLS 抖动）必须给重试机会 —— 真实日志里 23 段译文
+        因为一次 ``Read timed out`` 就直接落原文，而同一代理下重试往往能成功。
+        """
         t = GoogleTranslator("en", "zh", None, True)
-        with mock.patch.object(t.session, "get") as m_get:
-            m_get.side_effect = requests.ConnectionError("reset")
-            with self.assertRaises(requests.ConnectionError):
-                t.do_translate("hello")
-        self.assertEqual(m_get.call_count, 1 + len(t.json_endpoints))
+        t.default_rpm = 0
+        with _frozen_backoff(GoogleTranslator.do_translate):
+            with mock.patch.object(t.session, "get") as m_get:
+                m_get.side_effect = requests.ConnectionError("reset")
+                with self.assertRaises(requests.ConnectionError):
+                    t.do_translate("hello")
+        self.assertEqual(m_get.call_count, 3 * (1 + len(t.json_endpoints)))
+
+    def test_google_read_timeout_is_retried_then_succeeds(self):
+        """``Read timed out`` 属于可重试传输错误：第二次端点命中即应返回译文。
+
+        真实故障：日志 23 段 ``Error: ... Read timed out. (read timeout=5)``，全部
+        直接落原文 —— 旧实现的 tenacity 只对 ``HTTPError`` 重试，超时一次就判死。
+        """
+        t = GoogleTranslator("en", "zh", None, True)
+        t.default_rpm = 0
+        with _frozen_backoff(GoogleTranslator.do_translate):
+            with mock.patch.object(t.session, "get") as m_get:
+                m_get.side_effect = [
+                    requests.ReadTimeout("Read timed out. (read timeout=5)"),
+                    self._json_response([["你好", "en"]]),
+                ]
+                self.assertEqual(t.do_translate("hello"), "你好")
+        self.assertEqual(m_get.call_count, 2)
+
+    def test_google_connect_timeout_logs_phase_hint(self):
+        """超时告警必须给出阶段线索（connect/代理握手 vs 服务端慢），不能只说被限流。"""
+        t = GoogleTranslator("en", "zh", None, True)
+        t.default_rpm = 0
+        with _frozen_backoff(GoogleTranslator.do_translate):
+            with mock.patch.object(t.session, "get") as m_get:
+                m_get.side_effect = requests.ConnectTimeout("connect timeout=10")
+                with self.assertLogs("pdf2zh.translator", level="WARNING") as logs:
+                    with self.assertRaises(requests.ConnectTimeout):
+                        t.translate("hello", ignore_cache=True)
+        self.assertTrue(
+            any("connect/proxy handshake timeout" in line for line in logs.output),
+            logs.output,
+        )
+        self.assertFalse(
+            any("被限流" in line for line in logs.output),
+            "传输层超时不能被报成限流",
+        )
+        # 逐次重试只留 debug：最终失败一条 WARNING（一条一因，不再刷 (Attempt x/3)）
+        self.assertFalse(
+            any("(Attempt" in line for line in logs.output),
+            logs.output,
+        )
 
     def test_google_all_endpoints_blocked_raises_instead_of_source_text(self):
         """所有端点都失败时必须上抛，绝不返回原文（否则会被缓存成"译文"）。"""

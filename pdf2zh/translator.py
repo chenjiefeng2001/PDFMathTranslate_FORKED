@@ -110,6 +110,30 @@ def _reset_endpoint_health() -> None:
     endpoint_health.reset()
 
 
+def _log_google_retry(retry_state) -> None:
+    """重试前记录一条 **debug** 级原因分类（WARNING 只留最终失败那一条）。
+
+    真实日志里 50 条 WARNING 全是 `Google Translate 请求被限流/失败，重试中...
+    (Attempt 1/3)`：一句话把「代理 CONNECT 超时」「Google 500」「真的被限流」
+    混在一起，排障无法区分主因，还让日志量翻倍。现在逐次尝试只留 debug，
+    最终失败由 :meth:`BaseTranslator._translate_and_store` 打一条带分类的
+    WARNING（一条一因）。
+    """
+    exc = None
+    outcome = getattr(retry_state, "outcome", None)
+    if outcome is not None:
+        try:
+            exc = outcome.exception()
+        except Exception:  # noqa: BLE001 -- tenacity 内部结构变化时保守处理
+            exc = None
+    logger.debug(
+        "Google Translate retry %d/3: %s: %s",
+        getattr(retry_state, "attempt_number", 1),
+        _classify_request_error(exc),
+        (str(exc) or "-").replace("\n", " ")[:180],
+    )
+
+
 class TranslationRateLimitError(RuntimeError):
     """持续限流的硬失败：整篇翻译应中止，而不是逐块回落原文。
 
@@ -273,10 +297,53 @@ def _split_long_text(text: str, limit: int = _LONG_TEXT_CHUNK):
 
 logger = logging.getLogger(__name__)
 
+
+def _env_seconds(name: str, default: float) -> float:
+    """读取秒级超时环境变量；非法/非正值回落到默认值。"""
+    raw = (os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = float(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
 #: 所有翻译 HTTP 请求的 (connect, read) 超时。Google/Bing 等在 443 不可达时
 #: 若不设超时，requests 会卡到系统级 TCP 超时（可长达数分钟），导致停止/退出
-#: 流程被拖死（“卡死在重试阶段”）。connect 5s 快速失败，read 20s 覆盖慢速代理。
-HTTP_TIMEOUT = (5, 20)
+#: 流程被拖死（“卡死在重试阶段”）。connect 默认 10s：走 HTTPS 代理（Clash/VPN）
+#: 时 CONNECT 隧道 + TLS 握手可能就要数秒，5s 会把「代理慢」误判成「Google 慢」
+#: （真实故障：23 段译文因 `Read timed out. (read timeout=5)` 落原文，而该文案
+#: 实际来自 CONNECT 阶段——urllib3 把 connect timeout 用作隧道 socket 的 read
+#: timeout）。read 默认 30s 覆盖慢速代理回包。
+HTTP_TIMEOUT = (
+    _env_seconds("PDF2ZH_HTTP_CONNECT_TIMEOUT", 10.0),
+    _env_seconds("PDF2ZH_HTTP_READ_TIMEOUT", 30.0),
+)
+
+
+def _classify_request_error(exc) -> str:
+    """把 requests 异常翻成「人能判断根因」的短语（日志/统计共用）。"""
+    if exc is None:
+        return "unknown error"
+    name = type(exc).__name__
+    if isinstance(exc, requests.exceptions.ProxyError):
+        return "proxy error (CONNECT failed / proxy closed the tunnel)"
+    if isinstance(exc, requests.exceptions.ConnectTimeout):
+        return "connect/proxy handshake timeout"
+    if isinstance(exc, requests.Timeout):
+        # requests 在 HTTPS 隧道阶段的超时仍报 "Read timed out"，
+        # 不能据此断定是服务端回包慢。
+        return "transport timeout (connect/handshake phase or slow response)"
+    if isinstance(exc, requests.exceptions.SSLError):
+        return "TLS handshake error"
+    if isinstance(exc, requests.ConnectionError):
+        return "connection error (DNS/reset/unreachable)"
+    if isinstance(exc, requests.HTTPError):
+        status = getattr(getattr(exc, "response", None), "status_code", None)
+        return f"HTTP {status}" if status else "HTTP error"
+    return name
 
 
 def _resolve_translator_proxy(envs=None) -> dict | None:
@@ -923,6 +990,12 @@ class BaseTranslator:
         try:
             translation = self._translate_respecting_limit(text)
         except Exception as exc:
+            logger.warning(
+                "Translation request failed (%s): %s: %s",
+                self.name,
+                _classify_request_error(exc),
+                (str(exc) or "-").replace("\n", " ")[:200],
+            )
             _record_engine_call(
                 self.name,
                 time.perf_counter() - started,
@@ -1084,14 +1157,13 @@ class GoogleTranslator(BaseTranslator):
         return session
 
     @retry(
-        retry=retry_if_exception_type(requests.HTTPError),
+        retry=retry_if_exception_type(
+            (requests.HTTPError, requests.Timeout, requests.ConnectionError)
+        ),
         stop=stop_after_attempt(3),
         wait=wait_exponential(multiplier=2, min=2, max=20),
         reraise=True,
-        before_sleep=lambda retry_state: logger.warning(
-            "Google Translate 请求被限流/失败，重试中... (Attempt %d/3)",
-            retry_state.attempt_number,
-        ),
+        before_sleep=_log_google_retry,
     )
     def do_translate(self, text):
         if len(text) > _LONG_TEXT_CHUNK:
