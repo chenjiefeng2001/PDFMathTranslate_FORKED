@@ -525,6 +525,7 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
 | 6 | 真实重跑两次任务的产品级留档 | 段落失败仅剩 Google 5xx/代理不可用；目录页无破损；书签数不降 |
 | 7 | R-07/R-08/R-09 复评 | 指标不劣于 §2.4，再决定是否动刀（结论见 §5：三条均不需改代码） |
 | 8 | R-13 内核依赖 + 深探测 | 重建后 `/api/health` 第二次起 `next_kernel_reason == null`、`probe_pending == false`；真实任务日志出现 `via bundled pdf2zh_next kernel` 且无 `kernel unavailable`（实测见 §8.4） |
+| 9 | R-14 端点健康抢锁降级 + R-15 长名结果可读化 | 日志不再出现 `endpoint_health.py:_lock` 栈/`Permission denied` 打死段落；长名书 mono/dual 结果名 ≤ 100 字符且保留可读前缀与 mode；`black --check` 干净（本轮未执行测试，见 §9.10） |
 
 **回退**：R-02 若在内核管线引入回归，用 `--parse-engine babeldoc`（或前端「解析引擎」
 切 legacy）即可回到本次两次真实翻译的路径；R-04 保留
@@ -538,7 +539,7 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
 
 | 编号 | 状态 | 落点 | 回归测试 |
 | --- | --- | --- | --- |
-| R-01 | 已落地 | `pdf2zh/atomic_state.py`（新）：`replace_with_retry` / `write_text_atomic`；`endpoint_health._write_state`、`rate_limit._write_state` 改用；`rate_limit._lock` 抢锁失败降级为无锁（`_LOCK_DEADLINE=15s`），不再抛 `Errno 13` | `tests/test_state_file_race.py`（5 条：重试成功、永久失败不抛、状态原子写、锁失败降级） |
+| R-01 | 已落地 | `pdf2zh/atomic_state.py`（新）：`replace_with_retry` / `write_text_atomic`；`endpoint_health._write_state`、`rate_limit._write_state` 改用；`rate_limit._lock` 抢锁失败降级为无锁（`_LOCK_DEADLINE=15s`），不再抛 `Errno 13` | `tests/test_state_file_race.py`（9 条：重试成功、永久失败不抛、状态原子写、锁失败降级、R-14 三条、并发压测） |
 | R-02 | 已落地（打包 + 可观测性） | `deploy/pdf2zh-api-sidecar.spec`：`_collect_next_kernel_datas()` 把 `pdf2zh_next/` 运行期子树（38 文件）作为 `datas` 打进 `pdf2zh/kernel/PDFMathTranslate-next.git/pdf2zh_next`，构建期硬断言；`/api/health` 返回 `next_kernel`（**R-13 已升级为后台深探测**），首次健康检查打一条 WARNING + 前端常驻横幅 | `tests/test_sidecar_bundle_completeness.py::TestNextKernelIsBundled`（4 条）；`tests/test_services_api.py::test_health_reports_next_kernel` |
 | R-03 | 已落地 | `translator.py`：`_env_seconds`、`HTTP_TIMEOUT=(connect 10s, read 30s)`（`PDF2ZH_HTTP_CONNECT_TIMEOUT` / `PDF2ZH_HTTP_READ_TIMEOUT` 可覆盖）、`_classify_request_error`；Google `do_translate` 重试扩展到 `Timeout`/`ConnectionError`（`ProxyError` 是其子类），`(Attempt x/3)` 逐次尝试改 DEBUG | `tests/test_translator.py`：`test_google_read_timeout_is_retried_then_succeeds`、`test_google_connect_timeout_logs_phase_hint`、`test_google_all_endpoints_unreachable_raises_transport_error`（重试次数断言） |
 | R-04 | 已落地 | `toc.py`：`_TOC_PAGE_TOK`/`_TOC_SPACE_PAGE_RE`/`_score_toc` 支持 `[A-Za-z]\d{1,3}`（`C1`/`A2`）；`babeldoc_toc_protect.py`：`_split_merged_toc_line` 支持单条目 + 作者尾、折行标题续行、白名单头（`Correction to:`/`Index`/…）、非锚定头定位；三件套输出（标题行/点线页码公式/作者尾行）；`_try_protect_merged_line` 单条目也走保护 | `tests/test_babeldoc_toc_protect.py`：23 条（含 `C1`、`Correction to:`、单条 + 作者尾、续行、作者尾后接 `Index`、一行两条不吞并） |
@@ -547,6 +548,8 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
 | R-12 | 已落地 | `translator.py`：逐次重试 DEBUG、最终失败在 `_translate_and_store` 打一条带分类的 WARNING；限流 fail-fast 只统计真实 429/CAPTCHA（`_record_rate_limit`），传输超时不再进限流计数 | 同上（`test_google_connect_timeout_logs_phase_hint` 断言不再出现 `(Attempt` 且不出现「被限流」） |
 | R-07/R-08/R-09 | **已复评结案（不改代码）** | R-07：内核产物表格结构与顺序完好，残留只是单元格内孤立缩写被无上下文翻译（翻译质量问题）；R-08：内核产物 `。。。` 计数 0、点线原样保留；R-09：现存混排全部是引用/缩写保留，legacy 断裂形态不复现。证据见 §5 | — |
 | R-13 | 已落地（复测中新发现） | `deploy/pdf2zh-api-sidecar.spec`：`_NEXT_KERNEL_HIDDEN` 写入 `hiddenimports` + 构建期 `find_spec` 断言；`pyproject.toml` 声明 `tomlkit`；`babeldoc_next_adapter.probe_next_kernel/next_kernel_status/next_kernel_probe_pending`（后台真 import 一次并缓存原因）；`/api/health` 增加 `next_kernel_reason`/`next_kernel_probe_pending`；前端横幅显示原因并在 pending 期间继续轮询；`runtime_service` 补正向证据日志 | `tests/test_services_api.py`（health 三字段 + 探测缓存 import 失败原因）、`tests/test_sidecar_bundle_completeness.py::test_spec_declares_kernel_third_party_deps` |
+| R-14 | 已落地（第三轮现场审计） | `pdf2zh/endpoint_health.py`：`_LOCK_DEADLINE = 15.0`；`_lock` 改为返回 `bool`（死线到点 / `OSError` 只打 DEBUG 后返回 `False`，**不再 raise**）；`_locked` 抢不到锁（含锁文件打不开、`_lock` 意外抛 `OSError`）一律降级为无锁 yield，写仍是 `atomic_state` 原子替换；`pdf2zh/translator.py`：`_record_endpoint_failure` / `_record_endpoint_success` 各加 `try/except Exception` → `logger.debug` 兜底 | `tests/test_state_file_race.py`：`test_endpoint_lock_timeout_degrades_instead_of_raising`、`test_endpoint_health_lock_error_never_propagates`、`test_endpoint_health_concurrent_updates_stay_parseable`（8 线程 × 50 次，0 异常、JSON 要么不存要么合法、无 `.tmp` 残留） |
+| R-15 | 已落地（第三轮现场审计） | `pdf2zh/services/runtime_service.py`：`_RESULT_SUFFIX_RE` 放宽为 `[-.](mono|dual|translated)(\.[A-Za-z0-9]+)$`（覆盖 `-mono.pdf`、`.mono.pdf`、`.zh-CN.mono.pdf`）；`_short_result_name` 超长名保留 stem 可读前缀 + 6 位短哈希（原名 + 源路径）+ mode 后缀，总长 ≤ `_MAX_RESULT_NAME_LEN = 100`；前缀不足 `_MIN_READABLE_STEM_LEN = 24` 才退回 `{digest}-{mode}`；无 mode 后缀的转储仍只留扩展名 | `tests/test_runtime_service_robustness.py::TestLongResultFilenameHash`（3 条：可读前缀且 ≤ 100、`.zh-CN.mono`/`.dual` 保留 mode 且互不相同、`_complete_file` 重命名后名字唯一且 preview/selected 重映射） |
 | R-10/R-11 | 非缺陷 | 不改 | — |
 
 ### 8.1 R-04 真实数据复核
@@ -656,4 +659,230 @@ spec 显式 `hiddenimports` 内核依赖 + 构建期断言；`/api/health` 深�
 > 结论：安装版现在真的跑在内核管线上（不再是「health 说 true、任务跑 legacy」的假绿）。
 > 判据也从「`next_kernel` 为 true」升级为「`next_kernel_reason == null` +
 > 任务日志出现 `via bundled pdf2zh_next kernel`」。
+
+---
+
+## 9. 第三轮现场审计：真实 12 本批量（2026-12-31 20:17 起，审计 2027-01-01 01:42–02:05）
+
+> 审计方式是**只读**：`GET /api/health`、`GET /api/tasks`、按字节读
+> `%TEMP%\pdf2zh-sidecar.log`、`Get-Process` / `Get-NetTCPConnection` 采样。
+> 没有 POST/DELETE 任务，也没有终止 sidecar 或桌面进程。日志文件在本次启动时被
+> 截断重开，因此文件里只有这一轮（378,397 字节 / 1,777 行）。
+
+### 9.1 现场
+
+| 项 | 实测 |
+| --- | --- |
+| 任务 | `task_615bbe249002`，`mode_choice=auto`，`parse_engine=babeldoc`，`diagnostic_summary: BabelDOC (pdf2zh_next kernel)` |
+| 批次 | 12 文件，**K=2**（`[task=task_615bbe249002] batch concurrent execution: 12 file(s), K=2, pipeline=babeldoc`，20:17:56） |
+| 进度 | 8/12 完成、`failed_files=0`、16 个产物（每本 mono+dual） |
+| 内核 | `/api/health`（01:42）= `next_kernel=true, next_kernel_reason=null, next_kernel_probe_pending=false` |
+| 后端 | `ONNX backend switch: auto -> dml`，但 `no GPU provider` → `providers=['CPUExecutionProvider']` |
+| 资源 | `Peak memory usage: 3994.21 MB`（单本）, sidecar 工作集 2,819 MB |
+
+单本耗时（`finish translate ... cost`）：2,797 / 2,911 / 1,982 / 3,298 / 1,027 / 2,672 /
+8,917 / 9,500 s。前 6 本 `call count ≈ cache call count`（本轮几乎全命中缓存），
+Plant Physiology / Physics 两本新书各 ~2.5 h —— 慢在网络重试 + CPU 版 doclayout，
+不是排版阶段卡死。
+
+### 9.2 R-13 判据：真实批量上全部成立
+
+- 8 条 `engine 'google' via bundled pdf2zh_next kernel`（21:04:37 … 01:07:05），**0 条** `kernel unavailable`
+- 20:17:25 `sidecar health check passed (first call; next_kernel=True)`、20:17:35 `pdf2zh_next kernel import verified`
+- 判据「`next_kernel_reason == null` + `probe_pending == false` + 任务日志 via kernel」在 12 本批量上成立。
+
+### 9.3 新 R-14（**P0**）：`endpoint_health` 抢锁超时仍然 `raise` —— 14 段译文被打死，其中 7 段是「已经翻好又被丢」
+
+这是 R-01 的**残留面**：R-01 只修了写路径（`_write_state` 吞掉 `os.replace` 的
+`WinError 5`）与 `rate_limit._lock`（降级为无锁），**没有**动
+`endpoint_health._locked` 的抢锁路径。本轮 `WinError 5` 计数 **0**、
+`rate_limit.py` 栈 **0**（R-01 生效），但 `endpoint_health.py:83 _lock` 的
+`msvcrt.locking` 5 s 死线到点仍然 `raise`。
+
+**证据（日志原文，本轮共 14 段）**
+
+```
+2026-12-31 23:14:20,633 ERROR babeldoc...il_translator: Error translating paragraph.
+Paragraph: TbhGM (? Right-chiralfields are described by SU(2) singlets: ...).
+Error: [Errno 13] Permission denied.
+  File "pdf2zh\babeldoc_next_adapter.py", line 412, in do_translate
+  File "pdf2zh\translator.py", line 105, in _record_endpoint_success
+  File "pdf2zh\endpoint_health.py", line 197, in record_success
+  File "contextlib.py", line 141, in __enter__
+  File "pdf2zh\endpoint_health.py", line 117, in _locked
+  File "pdf2zh\endpoint_health.py", line 83, in _lock
+PermissionError: [Errno 13] Permission denied
+```
+
+- 14 段里 **7 段**栈是 `_record_endpoint_failure`（23:38/23:39/00:30 一批），
+  **7 段**栈是 `_record_endpoint_success`（23:14–23:16、00:10、00:30）。
+  后者意味着：**Google 已经给出译文，只因「清冷却」抢不到锁，整段被
+  BabelDOC 判失败并保留原文** —— 这正是 R-01 立下的约定（状态文件故障绝不能
+  丢译文）被打破的地方。
+- 25 段失败段落里 **14 段（56%）** 是这条自伤，网络原因只有 11 段
+  （429/CAPTCHA 7、HTTP 500 3、单个 ReadTimeout 1）。段落失败率：25 / 27,061 次
+  `translate call` ≈ 0.09%（按真实网络调用 27,061 − 20,713 缓存 ≈ 6,348 次算 ≈ 0.39%）。
+
+**根因**
+
+1. `_locked` 在**持锁期间**做 `_read_state` + `_write_state`，后者是
+   `mkstemp`+`os.replace`，且 `os.replace` 自带 5 次、~0.3 s 的重试退避；
+2. K=2 × 每文件数十个翻译线程，429 风暴时几十个线程同时打同一个 key 的锁；
+   排队时长 = 等待者数 × 单次持锁时长，实测 > 5 s；
+3. `_lock` 到点 `raise OSError`（Windows 上 `EACCES` → `PermissionError`），
+   而 `translator._record_endpoint_failure/_record_endpoint_success` 没有任何兜底。
+
+`tests/test_state_file_race.py::test_record_success_never_raises` 之所以没拦住：
+它 monkeypatch 的是 `atomic_state.os.replace`，**没有** monkeypatch `_lock`。
+
+**修复方案**
+
+- `pdf2zh/endpoint_health.py`：
+  - `_lock` 改为返回 `bool`（与 `rate_limit._lock` 同款）：死线到点 `logger.debug`
+    后返回 `False`，**不再 raise**；
+  - `_locked` 在 `_lock` 返回 `False` 时**降级为无锁 yield**（写入仍是
+    `write_text_atomic`，不会写出半个 JSON），语义退化为「这一次冷却记录可能
+    不精确」，代价远小于丢段；
+  - 死线与 `rate_limit` 对齐（`_LOCK_DEADLINE = 15.0`）。
+- `pdf2zh/translator.py`：`_record_endpoint_failure` / `_record_endpoint_success`
+  各自包一层 `try/except Exception` → `logger.debug`（把不变量钉在调用点，
+  即使将来 endpoint_health 再改也不外溢）。
+- 回归测试（`tests/test_state_file_race.py`）：
+  1. `monkeypatch.setattr(endpoint_health, "_lock", lambda handle: False)`
+     → `record_failure()` 返回 `(1, >0)`、`record_success()` 不抛；
+  2. `monkeypatch` 让 `_lock` 抛 `PermissionError`
+     → 两个入口仍然不抛（防御第二层）；
+  3. 8 线程 × 50 次 `record_failure` / `record_success` 并发压测：
+     `PermissionError` 计数 0、状态文件要么不存在要么是合法 JSON。
+
+**验证**：全量 `pytest tests`、`black --check`；下一次真实批量日志里
+`Error translating paragraph ... Permission` 计数必须为 **0**。
+
+**落地**（本轮已改代码与用例，按用户要求**未执行**测试）：见 §8 实施记录
+R-14 行与 §9.10。
+
+### 9.4 R-03 残留（**P1**）：内核适配器的 connect 预算仍是 5 s
+
+- 本轮 `Read timed out. (read timeout=5)` **79 条**、`SSLEOF ... _ssl.c:1018` 37 条、
+  `ProxyError` 6 条、`429` 18 条、`500` 6 条、`empty JSON` 10 条。
+- `read timeout=5` 是**误导性标签**：本地复现（`%TEMP%\opencode\fpcheck\probe_connect_timeout_label.py`，
+  静默代理 + `timeout=(2, 20)`）得到
+  `ReadTimeout: HTTPSConnectionPool(...): Read timed out. (read timeout=2)` ——
+  urllib3 在 CONNECT/隧道阶段把 **connect 预算**印成 `read timeout`。
+  日志里的栈同样落在 `_prepare_proxy` → `_connect_tls_proxy` → `do_handshake`。
+- 该预算来自 `pdf2zh/babeldoc_next_adapter.py:240 request_timeout = (5, 20)`
+  （内核 Google 端点回退的 `do_translate`），而 legacy 已按 R-03 改成
+  `HTTP_TIMEOUT=(connect 10, read 30)`（`PDF2ZH_HTTP_CONNECT_TIMEOUT/READ_TIMEOUT` 可覆盖）。
+- 修法：适配器复用 `pdf2zh.translator.HTTP_TIMEOUT`（或同名 env），
+  429/500 语义不变；只把 CONNECT 的 5 s 拉齐到 10 s。
+
+### 9.5 新 R-15（**P1**）：长名书的结果文件被折叠成 `sha1[:8].pdf`，mono/dual 不可辨
+
+`runtime_service._short_result_name()` 的规则：名字 > `_MAX_RESULT_NAME_LEN = 100`
+→ `sha1(source_path)[:8]` + 后缀，而后缀靠
+`_RESULT_SUFFIX_RE = r"-(mono|dual|translated)(\.[A-Za-z0-9]+)$"` 识别。
+内核产物的命名是 `...no_watermark.zh-CN.mono.pdf`（分隔符是 **`.`** 不是 `-`），
+正则失配 → 退化成纯摘要名。
+
+本轮实测（`C:\Users\14977\Downloads\Translate\`）：
+
+| 源书 | 结果名 | 页数 | 字节 | 说明 |
+| --- | --- | --- | --- | --- |
+| Plant Physiology（91 字符） | `...no_watermark.zh-CN.mono.pdf` / `.dual.pdf` | 321 / 642 | 14,133,665 / 27,620,172 | 可读 |
+| Physics from Symmetry（106 字符） | `ebde2a1f.pdf` / `6aabdeb7.pdf` | 282 / 564 | 36,319,039 / 38,935,198 | **完全不可辨**（`selected_file` 也是 `ebde2a1f.pdf`） |
+
+后果：用户拿到两个 8 位十六进制文件名，既分不出 mono/dual，也看不出是哪本书；
+桌面端结果列表/下载名也随之变成摘要名（审稿里「产物名字莫名」正是这条）。
+
+修法（`pdf2zh/services/runtime_service.py`）：
+
+- 正则放宽为 `[-.](mono|dual|translated)(\.[A-Za-z0-9]+)$`（同时覆盖
+  `-mono.pdf`、`.mono.pdf`、`.zh-CN.mono.pdf`）；
+- 命中时保留可读前景：`{stem 前缀}-{6 位名哈希}-{mono|dual}.pdf`，前缀预算 =
+  `100 − mode 后缀 − 6 − 1 = 84` 字符（实测取到 84，足够带完整书名主体），
+  总数仍 ≤ 100；6 位短哈希（原名 + 源路径）保证「前缀相同 / 同名不同源」的长书名
+  不会互相覆盖。只有前缀不足 `_MIN_READABLE_STEM_LEN = 24` 时才退成
+  `{digest}-{mono|dual}.pdf`；
+- 回归测试：造一个 120 字符 stem 的 `...no_watermark.zh-CN.mono.pdf` /
+  `.dual.pdf`，断言两个新名都带 `mono`/`dual` 且互不相同、长度 ≤ 100，
+  且都以可读前缀开头；`_complete_file` 端到端断言重命名后名字唯一、
+  preview/selected 已重映射。
+
+**落地**（本轮已改代码与用例，按用户要求**未执行**测试）：见 §8 实施记录
+R-15 行与 §9.10。
+
+### 9.6 新 R-16（**P2**，上游）：`clean=True` 保存超时回落 `clean=False`
+
+```
+00:54:33 WARNING babeldoc...pdf_creater: Font subsetting timeout after 60 seconds, terminating subprocess
+00:56:50 WARNING babeldoc...pdf_creater: PDF save with clean=True timeout after 120 seconds, terminating subprocess
+00:56:51 INFO    babeldoc...pdf_creater: Falling back to save with clean=False
+01:00:18 WARNING babeldoc...pdf_creater: PDF save with clean=True timeout after 120 seconds, terminating subprocess
+01:00:18 INFO    babeldoc...pdf_creater: Falling back to save with clean=False
+```
+
+- 400+ 页书上必现（60 s / 120 s 是 babeldoc 内部的子进程死线，本仓库不可配）；
+- 代价：`clean` 层（原始文本层清理）在这两本上被跳过，产物仍可用但文本提取会
+  多出一层；另外每次超时白等 2–3 min。
+- 建议（不改代码）：给大书分卷 / 提高机器余量后重跑；若上游暴露超时 env 再接。
+
+### 9.7 现场事件（**P1 观察**）：01:45 起 sidecar 被**整体挂起**，不是代码死锁
+
+| 采样时刻 | 证据 |
+| --- | --- |
+| 01:54–02:05 | `/api/health` 12 s / 6 s / 5 s 全部超时；裸 TCP 可 connect（230 ms），发 `GET /api/tasks` 后 **20 s 无任何字节** |
+| 同上 | `Get-Process`：**90/90 线程 `Wait, Suspended`**；CPU `TotalProcessorTime` 10 s 增量 **0.00 s**（对照 PowerShell 自身 0.19 s、MsMpEng 3.17 s/5 s） |
+| 同上 | 句柄 533 不增长、无子进程、WS 稳定 2,819 MB |
+| 同上 | 任务 `updated_at` 冻在 **01:44:33**（进度 69.87%、`stage_detail` page 329/858）；日志最后一次写入 **01:17:02**（`start to translate: Gravity ...`，doclayout 解析期本来不打 INFO） |
+| 对照 | 桌面进程线程等待原因正常分布（`UserRequest`/`EventPairLow`/`Unknown`），说明不是整机冻结 |
+
+判定：**进程级 suspend**（每个线程 wait reason 都是 `Suspended`），
+而不是 Python 内部死锁（死锁会留下 `Executive`/`EventPair*` 等待者）。
+候选原因（现场无法进一步证伪）：EDR/Defender 扫描冻结（MsMpEng 当时在持续吃 CPU）、
+外部工具/宿主策略 `Suspend`、系统 session 转换（`Kernel-Power` 566：
+16→18 @01:18:40、18→19 @01:35:29、19→21 @01:38:21）。
+
+处置建议（**不要**在本轮做）：用 Process Explorer 的 *Resume* 恢复该进程；
+或重启桌面端（8 本已完成，产物已在盘上，重跑只需补剩下 4 本）。
+
+代码侧建议 **R-17（P1）**：桌面壳目前只在启动时 `wait_for_api`（`main.rs`），
+运行期没有任何健康看门狗。建议每 30 s 一次 `GET /api/health`（3 s 超时），
+连续 3 次失败 → 前端横幅「后端无响应（可能被系统/安全软件挂起）」+ 一键重启 sidecar
+（保留任务、从头补齐）。这样「进度条永久卡住」才会变成可解释的状态。
+
+### 9.8 其余已修项本轮回归确认
+
+| 项 | 本轮实测 |
+| --- | --- |
+| R-01（写路径） | `WinError 5` **0** 次；`rate_limit.py` 栈 **0** 次（但抢锁路径见 R-14） |
+| R-04 | `BabelDOC TOC protect: split line` **878** 条；`(merged)` 条目正常 |
+| R-06 | `U+FFFD` **0**、ANSI 转义 **0**；NUL 字节 948（ORT 自己的 UTF-16LE 块，Rust 读取侧已剥离，范围外） |
+| R-13 | 见 §9.2 |
+| R-08 | `。。。` **0** 处 |
+| 段落失败 | 25 / 27,061 `translate call`（429 7、500 3、ReadTimeout 1、R-14 自伤 14） |
+| 其他 | `pseudo-code protection disabled (auto skipped (N pages > 30 page cap))` 属既定页数上限；K=2 下 `current_file_name` 只显示两个并发文件中的一个（P2 观察，不影响产物） |
+
+### 9.9 本节结论
+
+1. **R-13 的修复在真实 12 本批量上站住了**：8/8 走内核、0 次回落、health 三字段自洽。
+2. 本轮真正的「丢译文」主因不是网络，而是 **R-14**（`endpoint_health` 抢锁超时
+   raise，14/25 段），其中一半发生在**成功路径**上 —— 优先级 P0，先修它。
+3. **R-15**（长名书结果折叠）是用户直接可见的产物缺陷，P1，改动小、可立刻落。
+4. **R-03 残留**（内核适配器 connect 5 s）与 **R-16**（大书 clean 保存超时）是
+   吞吐/质量层面的减分项，分别按「对齐 legacy 超时」「上游限制」处理。
+5. 01:45 的挂起来自进程被外部 suspend（现场证据齐全），属环境事件；
+   代码侧该补的是 **R-17** 运行期健康看门狗，让「卡住」可见、可恢复。
+
+### 9.10 本轮落地清单（R-14 / R-15）
+
+按用户要求：**只改代码与用例，不执行任何测试/质量门**（未跑 `pytest`、
+`black --check`、`cargo`），因此本节只记「改了什么 + 怎么验」，不写「已通过」。
+
+| 项 | 改动 | 验收方式（待执行） |
+| --- | --- | --- |
+| R-14 | `pdf2zh/endpoint_health.py`：`_LOCK_DEADLINE = 15.0`；`_lock` 返回 `bool`（超时/`OSError` 只 DEBUG + `False`，不再 raise）；`_locked` 抢锁失败（含锁文件打不开、`_lock` 意外抛错）降级为无锁 yield，写仍原子；`pdf2zh/translator.py`：两个记录函数加 `except Exception` → DEBUG | `pytest tests/test_state_file_race.py`（9 条）；下次真实批量日志 `endpoint_health.py:* _lock` + `Permission denied` 计数 = 0 |
+| R-15 | `pdf2zh/services/runtime_service.py`：`_RESULT_SUFFIX_RE` 认 `[-.]` 分隔；`_short_result_name` 保留 ≤84 字符可读前缀 + 6 位短哈希（原名 + 源路径）+ mode 后缀，总长 ≤ 100；前缀 < 24 字符才退纯摘要名 | `pytest tests/test_runtime_service_robustness.py::TestLongResultFilenameHash`（3 条）；真实重跑长名书时结果名形如 `Physics ...-9f3a1c-mono.pdf` |
+
+未在本轮落地的记录（保持待办）：R-03 残留（内核适配器 `(5, 20)` 预算）、
+R-16（上游 `clean=True` 120 s 保存超时）、R-17（桌面端运行期健康看门狗）。
 
