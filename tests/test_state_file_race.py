@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 import pytest
 
@@ -90,6 +91,60 @@ def test_rate_limit_lock_failure_degrades_instead_of_raising(state_dir, monkeypa
     slept = rate_limit.reserve("google", interval=1.0)
     assert slept >= 0.0
     rate_limit.note_rate_limited("google")  # 同样不得抛
+
+
+def test_endpoint_lock_timeout_degrades_instead_of_raising(state_dir, monkeypatch):
+    """R-14：端点健康抢锁超时返回 False，记失败/记成功都必须正常返回。
+
+    真实审计（12 文件 / K=2）里 14 段译文被 ``_lock`` 的 5 s 死线打死，其中
+    7 段栈在 ``record_success``——译文已经拿到，只是「记成功」抢不到锁。
+    """
+    monkeypatch.setattr(endpoint_health, "_lock", lambda handle: False)
+    failures, cooldown = endpoint_health.record_failure("google:scraper:lockless")
+    assert failures == 1
+    assert cooldown > 0
+    endpoint_health.record_success("google:scraper:lockless")  # 不得抛
+    assert endpoint_health.is_available("google:scraper:lockless") is True
+
+
+def test_endpoint_health_lock_error_never_propagates(state_dir, monkeypatch):
+    """即使 ``_lock`` 直接抛 PermissionError（旧版行为），也不得冒泡给调用方。"""
+
+    def boom(handle):
+        raise PermissionError(13, "Permission denied")
+
+    monkeypatch.setattr(endpoint_health, "_lock", boom)
+    failures, cooldown = endpoint_health.record_failure("google:scraper:denied")
+    assert failures == 1
+    assert cooldown > 0
+    endpoint_health.record_success("google:scraper:denied")
+
+
+def test_endpoint_health_concurrent_updates_stay_parseable(state_dir, monkeypatch):
+    """多线程（并行页 worker 的进程内类比）同时记健康状态：不抛且 JSON 不损坏。"""
+    monkeypatch.setattr(endpoint_health, "_LOCK_DEADLINE", 0.5)
+    errors = []
+
+    def worker(idx):
+        for _ in range(50):
+            try:
+                endpoint_health.record_failure("google:json:hot")
+                endpoint_health.record_success("google:json:hot")
+            except Exception as exc:  # noqa: BLE001 -- 就是被测的「不应抛」
+                errors.append(exc)
+                return
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    state_path = state_dir / (endpoint_health._file_stem("google:json:hot") + ".json")
+    if state_path.exists():
+        json.loads(state_path.read_text(encoding="ascii"))  # 不得是半个 JSON
+    endpoint_health.record_failure("google:json:hot")  # 冷却表仍可写
+    assert [p.name for p in state_dir.iterdir() if p.name.endswith(".tmp")] == []
 
 
 def test_rate_limit_state_write_is_atomic(state_dir):

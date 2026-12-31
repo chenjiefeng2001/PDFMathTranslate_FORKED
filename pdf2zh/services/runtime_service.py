@@ -155,12 +155,18 @@ _MINERU_LONG_DOC_PAGES = 300
 #: 结果文件名长度上限（字符）。下载文件名 = 磁盘 basename：源文件名超长
 #: （如几百字的长标题）时 ``{stem}-mono.pdf`` 会超过浏览器/OS 的文件名上限，
 #: 导致下载完全不可用。超过此上限的结果文件在 ``_complete_file`` 时改写为
-#: ``{hash}-{suffix}`` 形式（哈希+特殊命名），不再沿用源文件名；短名保持
-#: 可读原样，不影响正常命名与既有测试。
+#: ``{可读前缀}-{短哈希}-{suffix}``（前缀太短时才退成 ``{hash}-{suffix}``），
+#: 短名保持可读原样，不影响正常命名与既有测试。
 _MAX_RESULT_NAME_LEN = 100
 
-#: 结果文件「特殊命名」后缀模式（-mono / -dual / -translated），hash 化时保留。
-_RESULT_SUFFIX_RE = re.compile(r"-(mono|dual|translated)(\.[A-Za-z0-9]+)$")
+#: 改写长名时至少保留的可读 stem 前缀长度（字符）。真实审计里
+#: ``ebde2a1f.pdf`` / ``6aabdeb7.pdf`` 这种纯哈希名让用户完全分不清是哪本书，
+#: 因此优先保留前缀。前缀放不下（≤此长度）时才退回纯哈希命名。
+_MIN_READABLE_STEM_LEN = 24
+
+#: 结果文件「特殊命名」后缀模式（``-mono`` / ``-dual`` / ``-translated``，也认
+#: ``.zh-CN.mono`` 这种点分隔写法），hash 化时保留。
+_RESULT_SUFFIX_RE = re.compile(r"[-.](mono|dual|translated)(\.[A-Za-z0-9]+)$")
 
 #: 每任务事件历史上限（P1-2）。progress/notice/log 事件无上限时,长任务
 #: （BabelDOC 0.2s 节流约 5 事件/秒≈6.7 分钟写满）会使内存与 SSE 重连
@@ -2233,21 +2239,29 @@ class RuntimeService:
 
     @staticmethod
     def _short_result_name(old_name: str, source_path: str) -> str:
-        """Rewrite an over-long result filename to ``{hash}-{suffix}``.
+        """Rewrite an over-long result filename to ``{readable}-{hash}-{suffix}``.
 
         The name served for download is the on-disk basename, so a result
         file derived from a very long source title (``{stem}-mono.pdf`` etc.)
         can exceed browser/OS filename limits and become completely
         undownloadable. Names above ``_MAX_RESULT_NAME_LEN`` are rewritten to
-        a short, deterministic hash of the source path while keeping the
-        special ``-mono`` / ``-dual`` / ``-translated`` suffix (or the plain
-        extension for dumps). Short names are returned unchanged.
+        a bounded name: a readable stem prefix plus a short deterministic hash
+        of the original name and source path, keeping the special ``-mono`` /
+        ``-dual`` / ``-translated`` suffix (``-mono.pdf`` or
+        ``.zh-CN.mono.pdf`` alike). The prefix is dropped only when it cannot
+        fit (``_MIN_READABLE_STEM_LEN``); dumps without a special suffix keep
+        just the extension. Short names are returned unchanged.
+
+        A pure hash name (``ebde2a1f.pdf``) was the old behaviour and became
+        unusable for downloads of several books at once: the user cannot tell
+        which artifact is which. Keeping the prefix restores that hint while
+        the hash keeps names unique and deterministic.
 
         Args:
             old_name: current result basename (``name`` entry).
-            source_path: origin used to derive the stable hash (the result
-                file's own path — unique per source file, so same input
-                always maps to the same short name).
+            source_path: origin used to derive the stable hash for the
+                hash-only fallback (the result file's own path — unique per
+                source file, so same input always maps to the same name).
 
         Returns:
             The (possibly rewritten) basename.
@@ -2257,7 +2271,17 @@ class RuntimeService:
         digest = hashlib.sha1(source_path.encode("utf-8", "replace")).hexdigest()[:8]
         m = _RESULT_SUFFIX_RE.search(old_name)
         if m:
-            return f"{digest}-{m.group(1)}{m.group(2)}"
+            mode_suffix = f"-{m.group(1)}{m.group(2)}"
+            stem = old_name[: m.start()]
+            # 短哈希取「原名 + 源路径」：同名前缀的两本长书名互不覆盖，同一输入
+            # 仍然稳定（重试/缓存友好）。
+            identity = f"{old_name}|{source_path}"
+            short = hashlib.sha1(identity.encode("utf-8", "replace")).hexdigest()[:6]
+            budget = _MAX_RESULT_NAME_LEN - len(mode_suffix) - len(short) - 1
+            prefix = stem[:budget].rstrip(" .-_")
+            if len(prefix) >= _MIN_READABLE_STEM_LEN:
+                return f"{prefix}-{short}{mode_suffix}"
+            return f"{digest}{mode_suffix}"
         return f"{digest}{os.path.splitext(old_name)[1] or ''}"
 
     def _shorten_result_entries(

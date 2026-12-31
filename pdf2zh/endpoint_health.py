@@ -15,6 +15,8 @@ Google 匿名端点的失败是按“端点”发生的（同一出口 IP 下 ``
   ``is_available`` 自动看到新状态；
 - 写路径用独立锁文件 + 临时文件 ``os.replace`` 原子替换（带重试，失败只放弃本次
   写入，绝不抛给调用方），避免读到半个 JSON；
+- 抢锁超过 ``_LOCK_DEADLINE`` 时同样降级为无锁继续（见 ``_lock``）：状态只是冷却
+  提示，丢一次记录远好过把整段译文判失败。
 - 目录可用 ``PDF2ZH_ENDPOINT_HEALTH_DIR`` 覆盖（测试隔离用），默认放在系统
   临时目录的 ``pdf2zh_endpoint_health`` 下。
 """
@@ -39,6 +41,10 @@ _local_cache: "Dict[Tuple[str, str], Tuple[int, int, int, float]]" = {}
 #: 目录名/键只用于测试隔离；实际进程内不需要频繁切换。
 _DIR_NAME = "pdf2zh_endpoint_health"
 _DIR_CACHE: dict[str, str] = {}
+#: 抢锁死线（秒）。与 ``rate_limit._LOCK_DEADLINE`` 同值：批量 12 文件 × K=2
+#: 时锁持有者可能正被 makedirs / 杀软扫描拖慢，5 s 不够（真实审计里 14 段译文
+#: 因此被打死，其中 7 段栈在「已翻好、只是记成功」的 ``record_success``）。
+_LOCK_DEADLINE = 15.0
 
 
 def state_dir() -> str:
@@ -72,24 +78,36 @@ def _paths(directory: str, key: str) -> Tuple[str, str]:
     )
 
 
-def _lock(handle) -> None:
+def _lock(handle) -> bool:
+    """尽力抢锁；超时/权限错误返回 ``False``，调用方降级为无锁。
+
+    端点健康状态只承载「这个端点还要冷却多久」。抢不到锁只意味着本轮少记一次
+    冷却，而把 ``OSError``（``WinError 5`` / ``Errno 13``）抛出去会让整段译文被判
+    失败——12 文件批量审计里 14 段是这样丢的，其中 7 段是「译文已经拿到，只是
+    ``record_success`` 没抢到锁」。见 ``rate_limit._lock`` 同样的取舍。
+    """
     if os.name == "nt":
         import msvcrt
 
         handle.seek(0)
-        deadline = time.monotonic() + 5.0
+        deadline = time.monotonic() + _LOCK_DEADLINE
         while True:
             try:
                 msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-                return
+                return True
             except OSError:
                 if time.monotonic() > deadline:
-                    raise
+                    logger.debug("endpoint-health lock timeout; continuing unlocked")
+                    return False
                 time.sleep(0.005)
-    else:
-        import fcntl
+    import fcntl
 
+    try:
         fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        return True
+    except OSError:  # pragma: no cover -- 非 Windows 罕见
+        logger.debug("endpoint-health flock failed; continuing unlocked")
+        return False
 
 
 def _unlock(handle) -> None:
@@ -109,16 +127,29 @@ def _unlock(handle) -> None:
 
 @contextmanager
 def _locked(directory: str, key: str):
+    """加锁后 yield 状态路径；抢不到锁时降级为无锁（写仍是原子替换）。"""
     state_path, lock_path = _paths(directory, key)
-    with open(lock_path, "a+b") as lock:
+    try:
+        lock = open(lock_path, "a+b")
+    except OSError:
+        # 连锁文件都打不开（权限 / 杀软）时同样降级，绝不把异常带给调用方。
+        logger.debug("endpoint-health lock file unavailable; continuing unlocked")
+        yield state_path
+        return
+    with lock:
         if os.name == "nt" and lock.tell() == 0:
             lock.write(b"0")
             lock.flush()
-        _lock(lock)
+        acquired = False
+        try:
+            acquired = _lock(lock)
+        except OSError:  # pragma: no cover -- _lock 自身已改为返回 bool
+            logger.debug("endpoint-health lock failed; continuing unlocked")
         try:
             yield state_path
         finally:
-            _unlock(lock)
+            if acquired:
+                _unlock(lock)
 
 
 def _read_state(path: str) -> Tuple[int, float]:

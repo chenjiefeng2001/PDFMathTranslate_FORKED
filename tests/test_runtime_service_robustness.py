@@ -24,6 +24,7 @@ from pdf2zh.services.runtime_service import (
     RuntimeService,
     TaskStage,
     TranslationRequest,
+    _MAX_RESULT_NAME_LEN,
 )
 
 
@@ -341,12 +342,17 @@ class TestExecuteTaskKeyboardInterrupt:
 
 
 class TestLongResultFilenameHash:
-    """下载文件名过长修复：超长结果文件名改写为 哈希+特殊命名。
+    """下载文件名过长修复：超长结果文件名改写为「可读前缀 + 短哈希 + 特殊命名」。
 
     Issue: 下载文件名 = 磁盘 basename，源文件名超长（如几百字标题）时
     ``{stem}-mono.pdf`` 超过浏览器/OS 文件名上限导致完全不可用。修复：
-    ``_complete_file`` 统一把超长结果文件名改写为 ``{hash}-{suffix}``，
-    短名保持可读原样（不影响既有行为）。
+    ``_complete_file`` 统一把超长结果文件名改写为长度有界的名字，短名保持
+    可读原样（不影响既有行为）。
+
+    真实审计回归（R-15）：12 本批量只译时，旧实现把 106 字符的书名直接换成
+    ``ebde2a1f.pdf`` / ``6aabdeb7.pdf``——下载到手完全分不清是 mono 还是 dual、
+    是哪本书；且 ``.zh-CN.mono.pdf`` 的点分隔后缀没被识别，mode 被整个丢掉。
+    现在保留 stem 前缀 + 短哈希 + ``-mono/-dual``，总长 ≤ ``_MAX_RESULT_NAME_LEN``。
     """
 
     def test_short_result_name_rewrites_long_names(self):
@@ -354,9 +360,11 @@ class TestLongResultFilenameHash:
         try:
             long_stem = "a" * 200
             mono = svc._short_result_name(f"{long_stem}-mono.pdf", "/tmp/src.pdf")
-            assert len(mono) <= 32
+            assert len(mono) <= _MAX_RESULT_NAME_LEN
             assert mono.endswith("-mono.pdf")
             assert mono != f"{long_stem}-mono.pdf"
+            # 可读前缀仍在（旧实现这里只剩 8 位十六进制）
+            assert mono.startswith("a" * 20)
             # JSON 转储无 -mono/-dual 后缀时只保留扩展名
             dump = svc._short_result_name(f"{long_stem}.json", "/tmp/src.pdf")
             assert dump.endswith(".json")
@@ -372,6 +380,29 @@ class TestLongResultFilenameHash:
             # 不同源路径 -> 不同哈希（批量任务互不覆盖）
             c = svc._short_result_name(f"{long_stem}-dual.pdf", "/tmp/other.pdf")
             assert a != c
+        finally:
+            svc.shutdown()
+
+    def test_short_result_name_keeps_mode_for_dot_separated_suffix(self):
+        """``.zh-CN.mono`` 点分隔后缀也必须保留 mode，且 mono/dual 互不相同。"""
+        svc = _service()
+        try:
+            # 真实审计里 Physics 书名 106 字符（含 no_watermark.zh-CN 段）
+            stem = (
+                "Physics for Scientists and Engineers with Modern Physics "
+                "Volume 1 Mechanics Waves and Thermodynamics no_watermark.zh-CN"
+            )
+            mono = svc._short_result_name(f"{stem}.mono.pdf", "/tmp/physics.pdf")
+            dual = svc._short_result_name(f"{stem}.dual.pdf", "/tmp/physics.pdf")
+            for name in (mono, dual):
+                assert len(name) <= _MAX_RESULT_NAME_LEN
+                assert name.startswith("Physics for Scientists")
+            assert mono.endswith("-mono.pdf")
+            assert dual.endswith("-dual.pdf")
+            assert mono != dual
+            # 短名（≤ 上限）不被动：否则会破坏用户可见的正常命名
+            short = "Physics.zh-CN.mono.pdf"
+            assert svc._short_result_name(short, "/tmp/physics.pdf") == short
         finally:
             svc.shutdown()
 
@@ -398,9 +429,10 @@ class TestLongResultFilenameHash:
             ts = svc.get_task_state(tid)
             assert ts.status == TaskStage.COMPLETED.value
             new_names = [rf["name"] for rf in ts.result_files]
-            assert all(len(n) <= 32 for n in new_names)
+            assert all(len(n) <= _MAX_RESULT_NAME_LEN for n in new_names)
             assert any(n.endswith("-mono.pdf") for n in new_names)
             assert any(n.endswith("-dual.pdf") for n in new_names)
+            assert len(set(new_names)) == len(new_names)  # mono/dual 不会撞名
             # 磁盘上的原文件名已被改写
             assert not mono.exists() and not dual.exists()
             for rf in ts.result_files:

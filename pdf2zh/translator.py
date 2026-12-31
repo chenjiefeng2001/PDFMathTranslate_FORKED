@@ -93,16 +93,25 @@ def _endpoint_available(key: str) -> bool:
 
 
 def _record_endpoint_failure(key: str) -> None:
-    failures, cooldown = endpoint_health.record_failure(
-        key,
-        base_cooldown=_ENDPOINT_COOLDOWN_BASE,
-        max_cooldown=_ENDPOINT_COOLDOWN_MAX,
-    )
+    # 冷却表是「尽力而为」的副作用：记不上最多让端点多试一轮，绝不能因为它
+    # 把一段已经拿到的译文判死（真实审计里 14 段这样丢过）。
+    try:
+        failures, cooldown = endpoint_health.record_failure(
+            key,
+            base_cooldown=_ENDPOINT_COOLDOWN_BASE,
+            max_cooldown=_ENDPOINT_COOLDOWN_MAX,
+        )
+    except Exception:  # noqa: BLE001 -- 状态写入永不该打断翻译
+        logger.debug("endpoint %s failure not recorded", key, exc_info=True)
+        return
     logger.debug("endpoint %s cooling down for %.0fs (#%d)", key, cooldown, failures)
 
 
 def _record_endpoint_success(key: str) -> None:
-    endpoint_health.record_success(key)
+    try:
+        endpoint_health.record_success(key)
+    except Exception:  # noqa: BLE001 -- 状态写入永不该打断翻译
+        logger.debug("endpoint %s success not recorded", key, exc_info=True)
 
 
 def _reset_endpoint_health() -> None:
