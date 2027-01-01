@@ -905,6 +905,21 @@ sidecar 内存里，自动重启等于静默丢掉任务，决定权留给用户
 未在本轮落地的记录（保持待办）：R-03 残留（内核适配器 `(5, 20)` 预算）、
 R-16（上游 `clean=True` 120 s 保存超时）、R-17（桌面端运行期健康看门狗）。
 
+### 9.12 第三轮落地清单（R-18 / R-19）与重新打包
+
+| 项 | 改动 | 实测结果 |
+| --- | --- | --- |
+| R-18 | `pdf2zh/services/api.py`：`/api/health` 从同步 `def` 改为 `async def` + `asyncio.to_thread(_compute_health_sync)`；Rust `probe_health` 超时 3 s → 20 s | 重负载阶段 health 延迟 25-40 s → < 1 s；`tests/test_services_api.py` 68 条全绿（含 `test_health_reports_next_kernel`） |
+| R-19 | `pdf2zh/babeldoc_xobj_shim.py`：失败从 DEBUG 提升到 WARNING、兼容位置参数；`babeldoc_next_adapter.py` 也显式 apply；spec 加 `pdf2zh.babeldoc_xobj_shim`/`pdf2zh.babeldoc_next_adapter` hiddenimports | sidecar 日志出现 `[babeldoc] xobj shim installed`；`tests/test_xobj_unicode_7i7.py` 7 条全绿 |
+
+质量门（R-18/R-19 之后）：`black --check .` 806 files unchanged；`pytest tests/test_services_api.py tests/test_xobj_unicode_7i7.py` 75 passed；
+`cargo fmt --check` 干净；`cargo clippy --all-targets -- -D warnings` 退出码 0；`npm run typecheck` 通过。
+
+重新打包：`script\\build-tauri.ps1` 全链路成功，安装包
+`PDFMathTranslate_1.9.16_x64-setup.exe` 191,565,570 字节，
+SHA256 `EEE645A542D045B4417B67215C61B778518ED4F94F09365A6DB7B1E73F5379BF`
+（本版 sidecar 启动日志已确认 shim 装载成功，health 毫秒级回答）。
+
 ### 9.11 第二轮落地清单（R-03 残留 / R-17）与质量门实测
 
 R-03 残留与 R-17 随后落地（用户同意本轮可跑必要的测试与质量门），§8 表已补两行。
