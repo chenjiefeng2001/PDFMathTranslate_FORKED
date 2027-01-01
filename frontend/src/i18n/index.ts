@@ -261,6 +261,8 @@ const SPA_OVERLAY = {
       legacy_pipeline_reason: "内核不可用原因：{{reason}}",
       backend_unreachable:
         "本地翻译服务不可达（HTTP {{status}}）。请确认 API 服务正在运行；桌面版可重启应用后重试。",
+      backend_stuck:
+        "本地翻译服务连续 90 秒无响应（可能被系统或安全软件挂起）。进度可能已停滞：已完成的结果文件仍在磁盘上，必要时重启应用后补齐剩余文件。",
       download_save_as: "另存为…",
       download_preview_action: "预览",
       preview_pick_hint: "点击文件行在下方预览 · 行内图标单独保存",
@@ -520,6 +522,8 @@ const SPA_OVERLAY = {
       legacy_pipeline_reason: "Kernel unavailable because: {{reason}}",
       backend_unreachable:
         "The local translation service is unreachable (HTTP {{status}}). Make sure the API is running, or restart the desktop app and retry.",
+      backend_stuck:
+        "The local translation service has not answered for 90 seconds (it may be suspended by the system or security software). Progress may be frozen: finished result files stay on disk, so restart the app and finish the remaining files when needed.",
       download_save_as: "Save as…",
       download_preview_action: "Preview",
       preview_pick_hint: "Click a row to preview · use row icons to save",

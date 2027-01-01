@@ -60,6 +60,29 @@ fn api_port() -> u16 {
     pick_free_port()
 }
 
+/// 单次语义探活：TCP 连通后发送 `GET /api/health` 并校验状态行是 200。
+///
+/// 启动路径（`wait_for_api`）与运行期看门狗（`runtime_watchdog`，R-17）共用：
+/// 只看「后端还能不能答一句 health」，不关心子进程句柄，也不阻塞启动。
+fn probe_health(port: u16, timeout: Duration) -> bool {
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpStream;
+
+    let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) else {
+        return false;
+    };
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    let request =
+        format!("GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    if stream.write_all(request.as_bytes()).is_err() {
+        return false;
+    }
+    let mut reader = BufReader::new(&stream);
+    let mut status_line = String::new();
+    reader.read_line(&mut status_line).is_ok() && status_line.contains("200")
+}
+
 /// 语义级健康检查：TCP 连通后发送 HTTP GET /api/health 并校验响应。
 ///
 /// 旧实现只做 TCP 探活（端口可连接 = 就绪），但 sidecar 进程可能"活着"
@@ -71,31 +94,10 @@ fn api_port() -> u16 {
 /// - 连接拒绝 / 超时 / 进程退出 → 未就绪
 /// - 其他状态码（如 503）→ sidecar 在响应但未就绪，继续等待
 fn wait_for_api(port: u16, child: &mut Child, timeout_secs: u64) -> (bool, String) {
-    use std::io::{BufRead, BufReader, Write};
-    use std::net::TcpStream;
-
     let deadline = std::time::Instant::now() + Duration::from_secs(timeout_secs);
     loop {
-        // 阶段 1：TCP 连通性
-        if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
-            stream.set_read_timeout(Some(Duration::from_secs(2))).ok();
-            stream.set_write_timeout(Some(Duration::from_secs(2))).ok();
-            // 阶段 2：HTTP 语义验证
-            let request = format!(
-                "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-            );
-            if stream.write_all(request.as_bytes()).is_ok() {
-                let mut reader = BufReader::new(&stream);
-                let mut status_line = String::new();
-                if reader.read_line(&mut status_line).is_ok() {
-                    // HTTP/1.1 200 OK → 完全就绪
-                    if status_line.contains("200") {
-                        return (true, String::new());
-                    }
-                    // 其他状态码（503 等）→ sidecar 在响应但未就绪，继续轮询
-                }
-            }
-            // TCP 通了但 HTTP 未就绪，继续等
+        if probe_health(port, Duration::from_secs(2)) {
+            return (true, String::new());
         }
         // fail-fast：子进程已退出（含 panic/绑定失败），继续轮询毫无意义。
         if let Some(status) = child.try_wait().ok().flatten() {
@@ -108,6 +110,43 @@ fn wait_for_api(port: u16, child: &mut Child, timeout_secs: u64) -> (bool, Strin
             return (false, format!("not ready within {timeout_secs}s"));
         }
         std::thread::sleep(Duration::from_millis(300));
+    }
+}
+
+/// 运行期健康看门狗（R-17）：让「进度条永久卡住」变成可解释的状态。
+///
+/// 现场审计（桌面端 12 本批量，2026-12-31/2027-01-01）：01:45 起 sidecar 的
+/// 90/90 线程全部 `Wait, Suspended`、CPU 增量 0、端口仍可 connect 但 20 s 无
+/// 任何字节响应，任务 `updated_at` 冻在 page 329/858 —— 前端只能表现为
+/// 「进度条不动」，用户无法区分「正在跑 doclayout」「在等网络」与「进程被
+/// 系统/安全软件挂起」。
+///
+/// 每 30 s 探一次 `/api/health`（3 s 超时）：连续 3 次失败（≈90 s）emit
+/// `backend-unresponsive`，前端渲染常驻横幅；恢复后 emit `backend-recovered`
+/// 让横幅自动消失。**不自动重启**：任务状态只在 sidecar 内存里，重启等于丢掉
+/// 在跑任务，这个决定必须留给用户（补跑剩余文件比静默丢进度安全）。
+fn runtime_watchdog(handle: &tauri::AppHandle, port: u16) {
+    use tauri::Emitter;
+
+    let mut failures: u32 = 0;
+    loop {
+        std::thread::sleep(Duration::from_secs(30));
+        if probe_health(port, Duration::from_secs(3)) {
+            if failures >= 3 {
+                eprintln!("pdf2zh backend answered again on 127.0.0.1:{port}");
+                let _ = handle.emit("backend-recovered", port);
+            }
+            failures = 0;
+            continue;
+        }
+        failures = failures.saturating_add(1);
+        if failures == 3 {
+            eprintln!(
+                "pdf2zh backend unresponsive on 127.0.0.1:{port} (3 probes failed); \
+                 process may be suspended"
+            );
+            let _ = handle.emit("backend-unresponsive", port);
+        }
     }
 }
 
@@ -484,16 +523,21 @@ fn main() {
                 return Ok(());
             }
             std::thread::spawn(move || {
-                // 看门狗：TCP 探活 + 子进程存活双监测。sidecar 提前死亡
+                // 启动看门狗：TCP 探活 + 子进程存活双监测。sidecar 提前死亡
                 // （bind 冲突/依赖损坏）立即失败，不再傻等满超时；超时上限
                 // 60s（实测 AV 与安装后扫描叠加时首启可达 20s+）。
-                let mut guard = watchdog_slot.lock().ok();
-                let outcome = match guard.as_mut().and_then(|c| c.as_mut()) {
-                    Some(child) => match wait_for_api(port, child, 60) {
-                        (true, _) => None,
-                        (false, why) => Some(why),
-                    },
-                    None => Some("internal error: server handle missing".to_string()),
+                // guard 收窄到一个作用域：失败分支要 kill_server(&watchdog_slot)
+                // 再抢同一把锁，`MutexGuard` 若活到闭包结尾就会自锁（旧实现即
+                // 死在这里：弹完错误对话框后进程既不退出也不回收 sidecar）。
+                let outcome = {
+                    let mut guard = watchdog_slot.lock().ok();
+                    match guard.as_mut().and_then(|c| c.as_mut()) {
+                        Some(child) => match wait_for_api(port, child, 60) {
+                            (true, _) => None,
+                            (false, why) => Some(why),
+                        },
+                        None => Some("internal error: server handle missing".to_string()),
+                    }
                 };
                 if let Some(why) = outcome {
                     eprintln!("pdf2zh API server failed on 127.0.0.1:{port}: {why}");
@@ -514,7 +558,11 @@ fn main() {
                         .blocking_show();
                     kill_server(&watchdog_slot);
                     handle.exit(1);
+                    return;
                 }
+                // R-17：后端已就绪，转入运行期健康看门狗（30 s 间隔 / 3 s 超时
+                // / 连续 3 次失败 emit 前端横幅）。
+                runtime_watchdog(&handle, port);
             });
 
             Ok(())

@@ -237,7 +237,13 @@ def _install_next_google_endpoint_fallback() -> None:
         remove_control_characters = module.remove_control_characters
         scraper_pattern = re.compile(r'(?s)class="(?:t0|result-container)">(.*?)<')
         rate_limit_status = frozenset({429, 503})
-        request_timeout = (5, 20)
+        # 与 legacy 路径（R-03）共用同一份超时预算：CONNECT 阶段 5 s 在按需
+        # 代理隧道（`_prepare_proxy` → `do_handshake`）建立时偏紧，而 urllib3 会
+        # 把 CONNECT 超时误标成 `Read timed out. (read timeout=5)`——真实 12 本
+        # 批量日志里这条出现 79 次。默认 (10, 30)，PDF2ZH_HTTP_CONNECT_TIMEOUT /
+        # PDF2ZH_HTTP_READ_TIMEOUT 可覆盖；429/500 的语义不变。
+        from pdf2zh.translator import HTTP_TIMEOUT as request_timeout
+
         json_headers = {
             "User-Agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "

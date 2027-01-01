@@ -85,6 +85,27 @@ def test_m_captcha_falls_back_to_same_host_json():
     ]
 
 
+def test_request_timeout_matches_legacy_budget():
+    """R-03 残留：内核适配器的 CONNECT/READ 预算必须与 legacy 同一份。
+
+    真实 12 本批量日志里 79 条 `Read timed out. (read timeout=5)` 其实都是
+    CONNECT 阶段（`_prepare_proxy` → `do_handshake`）被 urllib3 标错的标签；
+    适配器原先写死 `(5, 20)`，legacy 已是 `HTTP_TIMEOUT=(10, 30)`。
+    """
+    from pdf2zh.translator import HTTP_TIMEOUT
+
+    translator_cls = _google_translator_class()
+    seen = []
+
+    def fake_get(url, **kwargs):
+        seen.append(kwargs.get("timeout"))
+        return _Response(text='<div class="t0">你好</div>')
+
+    dummy = _Dummy(session=_Session(fake_get))
+    assert translator_cls.do_translate(dummy, "Hello") == "你好"
+    assert seen == [HTTP_TIMEOUT]
+
+
 def test_all_endpoints_blocked_message_triggers_cooldown_heuristic():
     translator_cls = _google_translator_class()
     calls = []

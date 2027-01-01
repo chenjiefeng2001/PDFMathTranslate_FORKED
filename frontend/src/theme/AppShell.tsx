@@ -128,6 +128,43 @@ export function AppShell({ children }: { children: ReactNode }) {
   // 目录齐全、health 报 true、任务却回落 legacy」这种事故只有原因能定位。
   const [legacyPipeline, setLegacyPipeline] = useState<string | null>(null);
 
+  // R-17：桌面壳的运行期健康看门狗在连续 3 次 `/api/health` 失败（≈90 s）后
+  // emit `backend-unresponsive`。现场审计里 sidecar 被系统/安全软件整体 suspend
+  // 时，前端只能表现为「进度条不动」，用户无法区分「在解析」与「被挂起」。
+  // 这里只做可见化：不自动重启（任务状态只在 sidecar 内存里，重启等于丢任务）。
+  const [backendStuck, setBackendStuck] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    let dispose: (() => void) | undefined;
+    void (async () => {
+      try {
+        const { listen } = await import("@tauri-apps/api/event");
+        const offUnresponsive = await listen("backend-unresponsive", () =>
+          setBackendStuck(true),
+        );
+        const offRecovered = await listen("backend-recovered", () =>
+          setBackendStuck(false),
+        );
+        if (cancelled) {
+          offUnresponsive();
+          offRecovered();
+          return;
+        }
+        dispose = () => {
+          offUnresponsive();
+          offRecovered();
+        };
+      } catch {
+        // 浏览器开发态没有 Tauri 事件通道：横幅不出现，其余功能不受影响。
+      }
+    })();
+    return () => {
+      cancelled = true;
+      dispose?.();
+    };
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     let timer = 0;
@@ -248,6 +285,15 @@ export function AppShell({ children }: { children: ReactNode }) {
                 ? t("ui.legacy_pipeline_reason", { reason: legacyPipeline })
                 : undefined
             }
+            style={{ borderRadius: 0 }}
+          />
+        )}
+        {backendStuck && (
+          <Alert
+            banner
+            type="error"
+            showIcon
+            message={t("ui.backend_stuck")}
             style={{ borderRadius: 0 }}
           />
         )}
