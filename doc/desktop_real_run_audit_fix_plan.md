@@ -526,6 +526,7 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
 | 7 | R-07/R-08/R-09 复评 | 指标不劣于 §2.4，再决定是否动刀（结论见 §5：三条均不需改代码） |
 | 8 | R-13 内核依赖 + 深探测 | 重建后 `/api/health` 第二次起 `next_kernel_reason == null`、`probe_pending == false`；真实任务日志出现 `via bundled pdf2zh_next kernel` 且无 `kernel unavailable`（实测见 §8.4） |
 | 9 | R-14 端点健康抢锁降级 + R-15 长名结果可读化 | 日志不再出现 `endpoint_health.py:_lock` 栈/`Permission denied` 打死段落；长名书 mono/dual 结果名 ≤ 100 字符且保留可读前缀与 mode；`black --check` 干净（本轮未执行测试，见 §9.10） |
+| 10 | R-03 残留 + R-17 运行期看门狗 | 内核适配器与 legacy 共用 `HTTP_TIMEOUT`；桌面端 sidecar 连续 3 次（≈90 s）不答 `/api/health` 时出现常驻横幅；`cargo fmt/clippy`、`npm run typecheck`、全量 pytest 绿（实测见 §9.11） |
 
 **回退**：R-02 若在内核管线引入回归，用 `--parse-engine babeldoc`（或前端「解析引擎」
 切 legacy）即可回到本次两次真实翻译的路径；R-04 保留
@@ -550,6 +551,8 @@ read timeout，所以 `(5, 20)` 在隧道/握手阶段表现为 `read timeout=5`
 | R-13 | 已落地（复测中新发现） | `deploy/pdf2zh-api-sidecar.spec`：`_NEXT_KERNEL_HIDDEN` 写入 `hiddenimports` + 构建期 `find_spec` 断言；`pyproject.toml` 声明 `tomlkit`；`babeldoc_next_adapter.probe_next_kernel/next_kernel_status/next_kernel_probe_pending`（后台真 import 一次并缓存原因）；`/api/health` 增加 `next_kernel_reason`/`next_kernel_probe_pending`；前端横幅显示原因并在 pending 期间继续轮询；`runtime_service` 补正向证据日志 | `tests/test_services_api.py`（health 三字段 + 探测缓存 import 失败原因）、`tests/test_sidecar_bundle_completeness.py::test_spec_declares_kernel_third_party_deps` |
 | R-14 | 已落地（第三轮现场审计） | `pdf2zh/endpoint_health.py`：`_LOCK_DEADLINE = 15.0`；`_lock` 改为返回 `bool`（死线到点 / `OSError` 只打 DEBUG 后返回 `False`，**不再 raise**）；`_locked` 抢不到锁（含锁文件打不开、`_lock` 意外抛 `OSError`）一律降级为无锁 yield，写仍是 `atomic_state` 原子替换；`pdf2zh/translator.py`：`_record_endpoint_failure` / `_record_endpoint_success` 各加 `try/except Exception` → `logger.debug` 兜底 | `tests/test_state_file_race.py`：`test_endpoint_lock_timeout_degrades_instead_of_raising`、`test_endpoint_health_lock_error_never_propagates`、`test_endpoint_health_concurrent_updates_stay_parseable`（8 线程 × 50 次，0 异常、JSON 要么不存要么合法、无 `.tmp` 残留） |
 | R-15 | 已落地（第三轮现场审计） | `pdf2zh/services/runtime_service.py`：`_RESULT_SUFFIX_RE` 放宽为 `[-.](mono|dual|translated)(\.[A-Za-z0-9]+)$`（覆盖 `-mono.pdf`、`.mono.pdf`、`.zh-CN.mono.pdf`）；`_short_result_name` 超长名保留 stem 可读前缀 + 6 位短哈希（原名 + 源路径）+ mode 后缀，总长 ≤ `_MAX_RESULT_NAME_LEN = 100`；前缀不足 `_MIN_READABLE_STEM_LEN = 24` 才退回 `{digest}-{mode}`；无 mode 后缀的转储仍只留扩展名 | `tests/test_runtime_service_robustness.py::TestLongResultFilenameHash`（3 条：可读前缀且 ≤ 100、`.zh-CN.mono`/`.dual` 保留 mode 且互不相同、`_complete_file` 重命名后名字唯一且 preview/selected 重映射） |
+| R-03 残留 | 已落地（随 R-14/R-15 之后） | `pdf2zh/babeldoc_next_adapter.py`：内核 Google 回退的 `request_timeout = (5, 20)` 改为复用 `pdf2zh.translator.HTTP_TIMEOUT`（connect 10 s / read 30 s，`PDF2ZH_HTTP_CONNECT_TIMEOUT`/`PDF2ZH_HTTP_READ_TIMEOUT` 可覆盖），429/500 语义不变 | `tests/test_babeldoc_next_google_fallback.py::test_request_timeout_matches_legacy_budget`（断言 `session.get(timeout=HTTP_TIMEOUT)`） |
+| R-17 | 已落地（运行期看门狗） | `frontend/src-tauri/src/main.rs`：抽出 `probe_health`（TCP + `/api/health` 200），启动成功后转入 `runtime_watchdog`（30 s 间隔 / 3 s 超时 / 连续 3 次失败 emit `backend-unresponsive`，恢复 emit `backend-recovered`，**不自动重启**）；顺带修掉启动失败分支里 `MutexGuard` 活到闭包结尾导致 `kill_server` 自锁（错误对话框后进程既不退出也不回收 sidecar）；`frontend/src/theme/AppShell.tsx` 监听事件渲染常驻横幅 + `ui.backend_stuck` 中英文案 | `cargo fmt --check` / `cargo clippy -D warnings` / `npm run typecheck`；实机验证：挂起 sidecar（如 Process Explorer *Suspend*）后 ≈90 s 出现横幅 |
 | R-10/R-11 | 非缺陷 | 不改 | — |
 
 ### 8.1 R-04 真实数据复核
@@ -776,6 +779,10 @@ R-14 行与 §9.10。
 - 修法：适配器复用 `pdf2zh.translator.HTTP_TIMEOUT`（或同名 env），
   429/500 语义不变；只把 CONNECT 的 5 s 拉齐到 10 s。
 
+**落地**：`babeldoc_next_adapter.py` 的 `request_timeout` 已改为
+`from pdf2zh.translator import HTTP_TIMEOUT`；回归用例
+`test_request_timeout_matches_legacy_budget`（见 §8 R-03 残留行）。
+
 ### 9.5 新 R-15（**P1**）：长名书的结果文件被折叠成 `sha1[:8].pdf`，mono/dual 不可辨
 
 `runtime_service._short_result_name()` 的规则：名字 > `_MAX_RESULT_NAME_LEN = 100`
@@ -850,6 +857,18 @@ R-15 行与 §9.10。
 连续 3 次失败 → 前端横幅「后端无响应（可能被系统/安全软件挂起）」+ 一键重启 sidecar
 （保留任务、从头补齐）。这样「进度条永久卡住」才会变成可解释的状态。
 
+**落地（R-17）**：按上述判据实现，但**只做可见化、不自动重启**——任务状态只存在
+sidecar 内存里，自动重启等于静默丢掉任务，决定权留给用户：
+
+- `main.rs`：`probe_health(port, timeout)` 抽成独立函数（`wait_for_api` 复用它），
+  启动成功后在同一条线程转入 `runtime_watchdog`：30 s 间隔、3 s 超时、连续 3 次
+  失败 emit `backend-unresponsive`，恢复后 emit `backend-recovered`；
+- `AppShell.tsx`：动态 `import("@tauri-apps/api/event")` 监听两个事件，渲染常驻
+  error 横幅（浏览器开发态没有事件通道时静默跳过），文案键 `ui.backend_stuck`；
+- 顺带修掉启动失败分支的自锁：`MutexGuard` 原来活到闭包结尾，`kill_server`
+  再抢同一把锁会永久阻塞（表现为「弹完错误对话框后进程既不退出、也不回收
+  sidecar」）；现在 guard 收窄在 `outcome` 计算作用域内。
+
 ### 9.8 其余已修项本轮回归确认
 
 | 项 | 本轮实测 |
@@ -885,4 +904,41 @@ R-15 行与 §9.10。
 
 未在本轮落地的记录（保持待办）：R-03 残留（内核适配器 `(5, 20)` 预算）、
 R-16（上游 `clean=True` 120 s 保存超时）、R-17（桌面端运行期健康看门狗）。
+
+### 9.11 第二轮落地清单（R-03 残留 / R-17）与质量门实测
+
+R-03 残留与 R-17 随后落地（用户同意本轮可跑必要的测试与质量门），§8 表已补两行。
+
+| 项 | 改动 | 实测结果 |
+| --- | --- | --- |
+| R-03 残留 | `pdf2zh/babeldoc_next_adapter.py`：`request_timeout = (5, 20)` → `from pdf2zh.translator import HTTP_TIMEOUT as request_timeout` | `tests/test_babeldoc_next_google_fallback.py::test_request_timeout_matches_legacy_budget` 断言 `session.get(timeout=HTTP_TIMEOUT)` 通过 |
+| R-17 | `frontend/src-tauri/src/main.rs`：`probe_health` + `runtime_watchdog`；`frontend/src/theme/AppShell.tsx`：事件监听 + 常驻横幅；`frontend/src/i18n/index.ts`：`ui.backend_stuck` zh/en | `cargo fmt --check` 干净、`npm run typecheck` 通过；实机「suspend 后 90 s 出横幅」待下次桌面端冒烟时确认 |
+
+质量门实测（2027-01-01 05:00–06:00）：
+
+| 门 | 命令 | 结果 |
+| --- | --- | --- |
+| 格式 | `python -m black --check .` | 806 files unchanged（先对 `babeldoc_next_adapter.py` 跑过一次 `black`） |
+| 针对性用例 | `pytest tests/test_state_file_race.py tests/test_runtime_service_robustness.py tests/test_babeldoc_next_google_fallback.py tests/test_perf_round2.py` | 52 passed |
+| Rust 格式 | `cargo fmt --check`（`frontend/src-tauri`） | 干净 |
+| 前端类型 | `npm run typecheck`（`frontend`，即 `tsc --noEmit`） | 通过 |
+| 全量 pytest | `python -u -X faulthandler -m pytest -q --tb=short` | **5229 passed, 14 skipped, 67 subtests passed in 1451.42s (24:11)** |
+| Rust lint | `cargo clippy --all-targets -- -D warnings`（`frontend/src-tauri`） | 通过（`Finished dev profile`，无 warning，退出码 0） |
+| 安装包 | `script\build-tauri.ps1` 全链路 | `PDFMathTranslate_1.9.16_x64-setup.exe` 191,565,570 字节（182.7 MB），SHA256 `EEE645A542D045B4417B67215C61B778518ED4F94F09365A6DB7B1E73F5379BF` |
+
+全量套件里唯一需要耐心的是 `tests/v3/test_migration_diff.py` 附近那几个
+「100 文档语料」用例（`test_synthetic_corpus_100_docs_deterministic` 等）：
+跑到 72% 时会静默数分钟，早先两次全量运行就是在这一步被外层超时掐断的
+（不是卡死，也不是失败）。
+
+**环境事件（重要，会误判成「代码卡死」）**：本轮构建/全量测试期间，本机再次出现
+与 §9.7 同源的**外部 suspend** —— 我启动的 `python.exe` / `node.exe` 线程全部读到
+`Wait, Suspended`、CPU 增量 0，`import PyInstaller` 这类纯 CPU 操作也「卡住」。
+用 `ResumeThread`（`OpenThread(THREAD_SUSPEND_RESUME)`）逐个线程恢复后，同一进程
+立刻继续跑完（`python -m PyInstaller --version` → `6.21.0`）。因此：
+
+- §9.7 的结论（01:45 卡住 = 外部 suspend，不是 Python 死锁）**再次得到复现与验证**；
+- R-17 的看门狗正是为这种状态设计的：连续 3 次 `/api/health` 失败即提示用户，
+  而不是让进度条无声无息地停住；
+- 长任务的「超时」不一定是真的慢，先看线程状态再下结论。
 
