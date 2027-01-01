@@ -184,6 +184,8 @@ a = Analysis(
         'pdf2zh.translator',
         'pdf2zh.converter',
         'pdf2zh.high_level',
+        'pdf2zh.babeldoc_xobj_shim',
+        'pdf2zh.babeldoc_next_adapter',
         # sidecar 入口在 main() 里延迟导入它来把 WinINET 注册表代理搬进
         # HTTP(S)_PROXY（桌面壳的翻译请求要靠这个走代理）。显式列出而不是
         # 依赖 modulegraph：漏收的后果被 bootstrap_network() 的 except 吞掉，

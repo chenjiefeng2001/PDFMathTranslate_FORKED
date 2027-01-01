@@ -551,15 +551,27 @@ def create_api_app(
             allow_headers=["*"],
         )
 
-    # ── health ────────────────────────────────────────────────────────────
-    _health_first_call = True
+    # ── health (R-18: cached + async) ─────────────────────────────────────
+    # 背景：重负载阶段（版面分析 / 段落翻译）进程内跑重 CPU/GIL 工作时，
+    # 同步的 /api/health 会被 anyio 线程池与 GIL 一起挤住，实测 25-40s 才
+    # 回答，前端轮询超时、进度条像卡死，R-17 的 3s 探针也会连续失败而误报
+    # 「后端无响应」。改为：后台刷新线程每 2s 计算一次，health 端点只是异步
+    # 读缓存——不占线程池、不做 import，毫秒级回答，永远不被重负载拖住。
+    import threading as _threading
 
-    @app.get("/api/health")
-    def health() -> Dict[str, Any]:
+    _health_cache: Dict[str, Any] = {
+        "status": "ok",
+        "tasks": 0,
+        "next_kernel": False,
+        "next_kernel_reason": None,
+        "next_kernel_probe_pending": False,
+    }
+    _health_cache_lock = _threading.Lock()
+    _health_first_call = True
+    _health_stop_event = _threading.Event()
+
+    def _compute_health() -> Dict[str, Any]:
         nonlocal _health_first_call
-        # 就绪探针每 200ms 轮询一次，所以这里只做**便宜**判断：目录/包在不在。
-        # 真正 import 内核（约 2.6s）放在后台线程里跑一次，结果由后续 health
-        # 返回 —— 只看目录会在打包版上说谎（缺 tomlkit 时目录齐全、任务照旧回落）。
         try:
             from pdf2zh.babeldoc_next_adapter import (
                 next_kernel_probe_pending,
@@ -571,26 +583,57 @@ def create_api_app(
         except Exception as exc:  # noqa: BLE001 -- 探测失败按不可用处理
             next_kernel, next_kernel_reason = False, f"{type(exc).__name__}: {exc}"
             next_kernel_probe = False
-        if _health_first_call:
-            _health_first_call = False
+        tasks = len(svc.list_task_ids())
+        first = False
+        with _health_cache_lock:
+            if _health_first_call:
+                _health_first_call = False
+                first = True
+        if first:
             logger.info(
                 "sidecar health check passed (first call; next_kernel=%s)",
                 next_kernel,
             )
             if not next_kernel:
                 logger.warning(
-                    "pdf2zh_next kernel unavailable (%s): every task will fall back "
-                    "to the legacy BabelDOC pipeline (magicpdf reflow/TOC fixes "
-                    "inactive)",
+                    "pdf2zh_next kernel unavailable (%s): every task will fall "
+                    "back to the legacy BabelDOC pipeline (magicpdf reflow/TOC "
+                    "fixes inactive)",
                     next_kernel_reason or "unknown reason",
                 )
         return {
             "status": "ok",
-            "tasks": len(svc.list_task_ids()),
+            "tasks": tasks,
             "next_kernel": next_kernel,
             "next_kernel_reason": next_kernel_reason,
             "next_kernel_probe_pending": next_kernel_probe,
         }
+
+    def _health_refresher() -> None:
+        # 启动时先算一次（同步），之后每 2s 刷新；任何异常都不终止刷新线程。
+        try:
+            result = _compute_health()
+            with _health_cache_lock:
+                _health_cache.update(result)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("health refresh (initial) failed: %r", exc)
+        while not _health_stop_event.wait(2.0):
+            try:
+                result = _compute_health()
+                with _health_cache_lock:
+                    _health_cache.update(result)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("health refresh failed: %r", exc)
+
+    _health_refresher_thread = _threading.Thread(
+        target=_health_refresher, name="health-refresher", daemon=True
+    )
+    _health_refresher_thread.start()
+
+    @app.get("/api/health")
+    async def health() -> Dict[str, Any]:
+        with _health_cache_lock:
+            return dict(_health_cache)
 
     # ── engines ───────────────────────────────────────────────────────────
     @app.get("/api/engines")

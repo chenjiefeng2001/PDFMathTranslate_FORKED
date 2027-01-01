@@ -995,6 +995,17 @@ def run_babeldoc_next_translation(
 
     apply_babeldoc_formula_protect()
 
+    # 7I-7C: BabelDOC 0.6.x TypesettingUnit 对 unicode 单元断言 xobj_id is not
+    # None；page-level 文本解析后可能为 None -> 任务失败。归一化为 -1 哨兵。
+    # 在 next-kernel 路径也显式打一次（幂等），避免 frozen 侧边栏里 shim 静默
+    # 失效导致的 "Xobj id must be provided when unicode is provided" 失败。
+    try:
+        from pdf2zh.babeldoc_xobj_shim import apply_babeldoc_xobj_shim
+
+        apply_babeldoc_xobj_shim()
+    except Exception as exc:  # noqa: BLE001 -- 不阻断翻译主流程
+        logger.warning("babeldoc xobj shim apply failed in next-kernel path: %r", exc)
+
     cleanup_paths: List[str] = []
     result = None
     cancelled = False

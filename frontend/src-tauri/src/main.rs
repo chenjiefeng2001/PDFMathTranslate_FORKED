@@ -121,7 +121,7 @@ fn wait_for_api(port: u16, child: &mut Child, timeout_secs: u64) -> (bool, Strin
 /// 「进度条不动」，用户无法区分「正在跑 doclayout」「在等网络」与「进程被
 /// 系统/安全软件挂起」。
 ///
-/// 每 30 s 探一次 `/api/health`（3 s 超时）：连续 3 次失败（≈90 s）emit
+/// 每 30 s 探一次 `/api/health`（20 s 超时）：连续 3 次失败（≈90 s）emit
 /// `backend-unresponsive`，前端渲染常驻横幅；恢复后 emit `backend-recovered`
 /// 让横幅自动消失。**不自动重启**：任务状态只在 sidecar 内存里，重启等于丢掉
 /// 在跑任务，这个决定必须留给用户（补跑剩余文件比静默丢进度安全）。
@@ -131,7 +131,11 @@ fn runtime_watchdog(handle: &tauri::AppHandle, port: u16) {
     let mut failures: u32 = 0;
     loop {
         std::thread::sleep(Duration::from_secs(30));
-        if probe_health(port, Duration::from_secs(3)) {
+        // R-18：探针超时 3 s → 20 s。重负载阶段（版面分析 / 段落翻译）进程内
+        // 的 GIL 与 anyio 线程池会被挤住，/api/health 实测会拖到 25-40 s 才答；
+        // 3 s 会把「正常但慢」误判成「后端无响应」，横幅在正常翻译全程闪个不停。
+        // 20 s 仍能抓住真正的挂起（suspended 进程永远不答），又不会把慢误报。
+        if probe_health(port, Duration::from_secs(20)) {
             if failures >= 3 {
                 eprintln!("pdf2zh backend answered again on 127.0.0.1:{port}");
                 let _ = handle.emit("backend-recovered", port);

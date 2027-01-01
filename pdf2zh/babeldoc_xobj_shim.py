@@ -37,6 +37,7 @@ passthrough 段落构造即用 ``xobj_id=-1``），因此 ``None`` 归一化为 
 
 from __future__ import annotations
 
+import inspect
 import logging
 import os
 import threading
@@ -54,6 +55,21 @@ _ORIGINAL_INIT: Optional[object] = None
 #: BabelDOC 自身定义的「无 XObject」哨兵（typesetting.py passthrough 用 -1）。
 _NO_XOBJ_SENTINEL = -1
 
+#: ``TypesettingUnit.__init__`` 的参数名，用于把位置参数映射到关键字，
+#: 这样无论 babeldoc 用关键字还是位置构造，``unicode``/``xobj_id`` 都能被看到。
+_TU_PARAM_NAMES: tuple[str, ...] = (
+    "self",
+    "char",
+    "formular",
+    "unicode",
+    "font",
+    "original_font",
+    "font_size",
+    "style",
+    "xobj_id",
+    "debug_info",
+)
+
 
 def get_babeldoc_xobj_shim_enabled() -> bool:
     """读取 xobj_id 归一化开关（环境变量，默认开启）。"""
@@ -64,9 +80,16 @@ def get_babeldoc_xobj_shim_enabled() -> bool:
 def _normalize_xobj_id_init(self, *args, **kwargs) -> None:
     """补丁版 ``TypesettingUnit.__init__``：unicode + xobj_id=None → -1。
 
+    兼容位置参数：把 ``args`` 按 ``_TU_PARAM_NAMES`` 映射回关键字再判断，
+    避免 babeldoc 某些路径用位置传 ``unicode``/``xobj_id`` 时绕过归一化。
     只归一化「无 XObject」状态；真实 xobj_id（0/正数）原样保留。随后调用
     原始 ``__init__``，其余行为完全一致。
     """
+    # 位置参数 -> 关键字映射（跳过 self）。
+    names = _TU_PARAM_NAMES[1:]
+    for idx, value in enumerate(args):
+        if idx < len(names):
+            kwargs.setdefault(names[idx], value)
     if kwargs.get("unicode") is not None and kwargs.get("xobj_id") is None:
         kwargs["xobj_id"] = _NO_XOBJ_SENTINEL
     assert _ORIGINAL_INIT is not None
@@ -76,10 +99,12 @@ def _normalize_xobj_id_init(self, *args, **kwargs) -> None:
 def apply_babeldoc_xobj_shim() -> None:
     """为 ``TypesettingUnit.__init__`` 打上 xobj_id 归一化补丁（幂等）。
 
-    babeldoc 缺失 / 导入失败 / 开关关闭时静默跳过，绝不干扰主流程。
+    任何失败都以 WARNING 记录（此前是 DEBUG，导致 frozen 侧边栏里 shim
+    静默失效而 nobody 知道）；绝不干扰主流程。
     """
     global _ORIGINAL_INIT
     if not get_babeldoc_xobj_shim_enabled():
+        logger.info("babeldoc xobj shim disabled by env")
         return
     with _PATCH_LOCK:
         if _ORIGINAL_INIT is not None:
@@ -88,17 +113,22 @@ def apply_babeldoc_xobj_shim() -> None:
             from babeldoc.format.pdf.document_il.midend.typesetting import (
                 TypesettingUnit,
             )
-        except Exception:  # noqa: BLE001 -- babeldoc 缺失/导入失败静默跳过
-            logger.debug("babeldoc xobj shim: TypesettingUnit unavailable")
+        except Exception as exc:  # noqa: BLE001 -- 记录但不阻断主流程
+            logger.warning("babeldoc xobj shim: TypesettingUnit unavailable: %r", exc)
             return
         original = getattr(TypesettingUnit, "__init__", None)
         if original is None:
+            logger.warning("babeldoc xobj shim: TypesettingUnit has no __init__")
+            return
+        # 幂等：若 __init__ 已被本 shim 包装过，不再重复包装。
+        if getattr(original, "__wrapped__", None) is _normalize_xobj_id_init:
+            _ORIGINAL_INIT = original
             return
         _ORIGINAL_INIT = original
         setattr(TypesettingUnit, "__init__", _normalize_xobj_id_init)
-        logger.info(
+        logger.warning(
             "[babeldoc] xobj shim installed "
-            "(TypesettingUnit xobj_id=None → -1 for unicode units)"
+            "(TypesettingUnit xobj_id=None -> -1 for unicode units)"
         )
 
 
